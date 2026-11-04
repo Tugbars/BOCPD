@@ -15,6 +15,13 @@
 #include <time.h>
 #include <string.h>
 
+#ifdef _MSC_VER
+#include <malloc.h>
+#define STACK_SHIFT(n) _alloca(n)
+#else
+#define STACK_SHIFT(n) __builtin_alloca(n)
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 static double get_time_ms(void)
@@ -128,6 +135,68 @@ static int test_mean_shift(void)
 
     bocpd_ultra_free(&cpd);
     return change_detected ? 0 : -1;
+}
+
+/* Bit n is set once run_detector_on_stack() has run at stack offset 16*n mod 32. */
+static unsigned stack_offsets_seen = 0;
+
+/*
+ * Runs a detector with everything a caller normally keeps on the stack. Called
+ * through a volatile pointer so it can never be inlined: it needs its own frame
+ * for the stack shifts in test_stack_alignment() to reach it.
+ */
+static int run_detector_on_stack(void)
+{
+    bocpd_asm_t cpd;
+    bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+
+    stack_offsets_seen |= 1u << (((uintptr_t)&cpd >> 4) & 1);
+
+    if (bocpd_ultra_init(&cpd, 100.0, prior, 64) != 0)
+        return -1;
+
+    for (int t = 0; t < 200; t++)
+        bocpd_ultra_step(&cpd, (double)(t % 7) * 0.25);
+
+    int ok = cpd.active_len > 0 && cpd.t == 200;
+    bocpd_ultra_free(&cpd);
+    return ok ? 0 : -1;
+}
+
+static int (*volatile run_on_stack)(void) = run_detector_on_stack;
+
+/*
+ * Both ABIs only guarantee 16-byte stack alignment at a call, and MinGW GCC
+ * cannot realign past that, so an aligned 32-byte move on a local faults
+ * whenever RSP sits at 16 mod 32. Compilers round alloca() sizes differently,
+ * so the sizes are varied and the test checks it really reached both offsets;
+ * otherwise a build with this bug could pass by luck of where the stack began.
+ */
+static int test_stack_alignment(void)
+{
+    printf("=== Test: Stack Alignment ===\n");
+
+    for (size_t size = 16; size <= 128; size += 16)
+    {
+        volatile char *shift = STACK_SHIFT(size);
+        shift[0] = 0;
+
+        if (run_on_stack() != 0)
+        {
+            printf("FAIL: detector misbehaved after a %zu byte shift\n\n", size);
+            return -1;
+        }
+    }
+
+    if (stack_offsets_seen != 3)
+    {
+        printf("FAIL: only reached stack offset mask %u, expected both\n\n",
+               stack_offsets_seen);
+        return -1;
+    }
+
+    printf("PASS: detector ran at both stack offsets\n\n");
+    return 0;
 }
 
 static void benchmark_throughput(void)
@@ -462,6 +531,9 @@ int main(void)
 #endif
 
     int failures = 0;
+
+    /* Stack alignment, first so a fault here is not blamed on anything else */
+    failures += (test_stack_alignment() != 0);
 
     /* Correctness test */
     failures += (test_mean_shift() != 0);

@@ -168,6 +168,12 @@
  * - AVX2 required (Haswell 2013+, Zen 2017+)
  * - FMA3 used for fused multiply-add
  *
+ * MINGW GCC BEFORE 16:
+ * - Build every AVX-enabled file that calls this library with
+ *   -Wa,-muse-unaligned-vector-move. That includes your own code: the compiler
+ *   can emit an aligned 32-byte store for a local bocpd_prior_t, which crashes
+ *   at random because it cannot realign the Windows stack past 16 bytes.
+ *
  * =============================================================================
  * THREAD SAFETY
  * =============================================================================
@@ -210,14 +216,6 @@ extern "C" {
 #else
 #include <stdlib.h>
 #define aligned_free(ptr) free(ptr)
-#endif
-
-#if defined(_MSC_VER)
-    #define BOCPD_ALIGNAS(x) __declspec(align(x))
-#elif defined(__GNUC__)
-    #define BOCPD_ALIGNAS(x) __attribute__((aligned(x)))
-#else
-    #define BOCPD_ALIGNAS(x)
 #endif
 
 /*=============================================================================
@@ -459,8 +457,25 @@ typedef struct bocpd_asm {
     
     size_t mega_bytes;     /**< Size of mega allocation in bytes.
                                 0 for pool-allocated detectors. */
-    
-} BOCPD_ALIGNAS(64) bocpd_asm_t;
+
+    /*-------------------------------------------------------------------------
+     * Padding
+     *
+     * Rounds sizeof up to a multiple of 64 so that detectors in a pool (whose
+     * base is 64-byte aligned) never share a cache line across threads.
+     *
+     * This is deliberately padding and NOT an aligned(64) attribute. An
+     * over-aligned type lets the compiler emit aligned 32-byte moves against
+     * this struct. Those fault for a detector held in a local on MinGW GCC,
+     * which cannot realign a frame past 16 bytes, and for one obtained from
+     * plain malloc() on any platform. The struct is never accessed by SIMD or
+     * by the assembly kernels, so natural alignment is all it needs. Size is
+     * checked at compile time in bocpd_ultra_opt_asm.c.
+     *------------------------------------------------------------------------*/
+
+    uint8_t reserved_pad[24];
+
+} bocpd_asm_t;
 
 /*=============================================================================
  * BUFFER ACCESS MACROS

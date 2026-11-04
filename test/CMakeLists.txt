@@ -39,6 +39,28 @@ else()
 endif()
 
 #===============================================================================
+# MinGW AVX Stack Alignment
+#===============================================================================
+#
+# Win64 GCC cannot realign a stack frame past 16 bytes, but GCC before 16 still
+# emits aligned 32-byte moves against locals, e.g. the vectorized initialisation
+# of a 32-byte bocpd_prior_t. Those fault whenever RSP happens to be 16 mod 32.
+# -mstackrealign does not help on this target. This option makes the assembler
+# encode every aligned vector move as its unaligned form, which costs nothing on
+# aligned data, and applies to each translation unit it is compiled into.
+
+if(MINGW)
+    include(CheckCCompilerFlag)
+    check_c_compiler_flag("-Wa,-muse-unaligned-vector-move" BOCPD_HAS_UNALIGNED_VECTOR_MOVE)
+    if(BOCPD_HAS_UNALIGNED_VECTOR_MOVE)
+        list(APPEND BOCPD_COMPILE_FLAGS -Wa,-muse-unaligned-vector-move)
+    else()
+        message(WARNING "This assembler lacks -muse-unaligned-vector-move (binutils "
+                        "2.38+). AVX builds may crash randomly on misaligned stacks.")
+    endif()
+endif()
+
+#===============================================================================
 # NASM Assembly Support
 #===============================================================================
 

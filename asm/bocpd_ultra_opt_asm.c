@@ -192,6 +192,11 @@
 #define BOCPD_USE_ASM_KERNEL 1
 #endif
 
+/* Pool detectors rely on this to stay on separate cache lines; see the padding
+ * note in bocpd_asm_t. If this fires after adding a field, resize reserved_pad. */
+typedef char bocpd_asm_size_is_cache_line_multiple[
+    (sizeof(bocpd_asm_t) % 64 == 0) ? 1 : -1];
+
 /*=============================================================================
  * INTERLEAVED BLOCK ACCESSORS
  *
