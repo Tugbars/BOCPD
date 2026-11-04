@@ -64,10 +64,17 @@ endif()
 # NASM Assembly Support
 #===============================================================================
 
-find_program(NASM_EXECUTABLE nasm)
+# The Windows NASM installer does not add itself to PATH, so fall back to its
+# all-users and per-user install locations. Anything on PATH still wins.
+find_program(NASM_EXECUTABLE nasm
+    PATHS
+        "$ENV{ProgramFiles}/NASM"
+        "$ENV{LOCALAPPDATA}/bin/NASM"
+)
 
 if(NOT NASM_EXECUTABLE)
-    message(FATAL_ERROR "NASM not found! Install NASM to build ASM kernels.")
+    message(FATAL_ERROR "NASM not found! Install NASM to build ASM kernels, or "
+                        "point to it with -DNASM_EXECUTABLE=<path to nasm>.")
 endif()
 
 message(STATUS "Found NASM: ${NASM_EXECUTABLE}")

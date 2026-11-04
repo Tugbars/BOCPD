@@ -137,7 +137,7 @@ static int test_mean_shift(void)
     return change_detected ? 0 : -1;
 }
 
-/* Bit n is set once run_detector_on_stack() has run at stack offset 16*n mod 32. */
+/* Bit n is set once a detector has run with its locals at 16*n mod 32. */
 static unsigned stack_offsets_seen = 0;
 
 /*
@@ -169,8 +169,10 @@ static int (*volatile run_on_stack)(void) = run_detector_on_stack;
  * Both ABIs only guarantee 16-byte stack alignment at a call, and MinGW GCC
  * cannot realign past that, so an aligned 32-byte move on a local faults
  * whenever RSP sits at 16 mod 32. Compilers round alloca() sizes differently,
- * so the sizes are varied and the test checks it really reached both offsets;
- * otherwise a build with this bug could pass by luck of where the stack began.
+ * so the sizes are varied, and on Windows the test checks it really reached
+ * both offsets; otherwise a build with this bug could pass by luck of where the
+ * stack began. Elsewhere the check is skipped: a compiler that realigns frames
+ * pins the callee's locals to one offset, and so cannot have this bug to find.
  */
 static int test_stack_alignment(void)
 {
@@ -188,14 +190,16 @@ static int test_stack_alignment(void)
         }
     }
 
+#ifdef _WIN32
     if (stack_offsets_seen != 3)
     {
         printf("FAIL: only reached stack offset mask %u, expected both\n\n",
                stack_offsets_seen);
         return -1;
     }
+#endif
 
-    printf("PASS: detector ran at both stack offsets\n\n");
+    printf("PASS: detector survived every stack shift\n\n");
     return 0;
 }
 
