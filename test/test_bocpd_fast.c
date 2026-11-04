@@ -244,6 +244,525 @@ static int test_stationary_data(void)
     return 0;
 }
 
+/*
+ * Exact reference: the textbook Student-t through libm. It shares nothing with
+ * the library's single-pass identity, tables or fast log and exp, so an error in
+ * any of those cannot cancel out. It does share the truncation and capacity
+ * rules, because those decide which distribution is being computed.
+ */
+#define REF_CAPACITY 256
+
+typedef struct
+{
+    size_t n;
+    size_t capacity;
+    double hazard;
+    bocpd_prior_t prior;
+    double r[REF_CAPACITY + 1];
+    double next[REF_CAPACITY + 1];
+    double ln_p[REF_CAPACITY + 1];
+    double mu[REF_CAPACITY + 1];
+    double kappa[REF_CAPACITY + 1];
+    double alpha[REF_CAPACITY + 1];
+    double beta[REF_CAPACITY + 1];
+    double p_changepoint;
+} reference_t;
+
+static void reference_init(reference_t *ref, double lambda, bocpd_prior_t prior,
+                           size_t capacity)
+{
+    memset(ref, 0, sizeof(*ref));
+    ref->n = 1;
+    ref->capacity = capacity;
+    ref->hazard = 1.0 / lambda;
+    ref->prior = prior;
+    ref->r[0] = 1.0;
+    ref->mu[0] = prior.mu0;
+    ref->kappa[0] = prior.kappa0;
+    ref->alpha[0] = prior.alpha0;
+    ref->beta[0] = prior.beta0;
+}
+
+static void reference_step(reference_t *ref, double x)
+{
+    const double pi = 3.14159265358979323846;
+    size_t n = ref->n;
+    double highest = -HUGE_VAL;
+
+    for (size_t i = 0; i < n; i++)
+    {
+        double a = ref->alpha[i];
+        double k = ref->kappa[i];
+        double nu = 2.0 * a;
+        double scale = ref->beta[i] * (k + 1.0) / (a * k);
+        double z = x - ref->mu[i];
+
+        ref->ln_p[i] = lgamma(a + 0.5) - lgamma(a) - 0.5 * log(nu * pi * scale) -
+                       (a + 0.5) * log1p(z * z / (nu * scale));
+        if (ref->ln_p[i] > highest)
+            highest = ref->ln_p[i];
+    }
+
+    double changepoint = 0.0;
+    for (size_t i = 0; i < n; i++)
+    {
+        double joint = ref->r[i] * exp(ref->ln_p[i] - highest);
+        ref->next[i + 1] = joint * (1.0 - ref->hazard);
+        changepoint += joint * ref->hazard;
+    }
+    ref->next[0] = changepoint;
+
+    size_t len = n + 1 > ref->capacity ? ref->capacity : n + 1;
+    double sum = 0.0;
+    for (size_t i = 0; i < len; i++)
+        sum += ref->next[i];
+
+    while (len > 1 && ref->next[len - 1] / sum < 1e-6)
+        len--;
+
+    sum = 0.0;
+    for (size_t i = 0; i < len; i++)
+        sum += ref->next[i];
+
+    ref->p_changepoint = 0.0;
+    for (size_t i = 0; i < len; i++)
+    {
+        ref->r[i] = ref->next[i] / sum;
+        if (i < 5)
+            ref->p_changepoint += ref->r[i];
+    }
+
+    for (size_t i = len - 1; i >= 1; i--)
+    {
+        double k = ref->kappa[i - 1];
+        double mu_old = ref->mu[i - 1];
+        double mu_new = (k * mu_old + x) / (k + 1.0);
+
+        ref->beta[i] = ref->beta[i - 1] + 0.5 * (x - mu_old) * (x - mu_new);
+        ref->mu[i] = mu_new;
+        ref->kappa[i] = k + 1.0;
+        ref->alpha[i] = ref->alpha[i - 1] + 0.5;
+    }
+
+    ref->mu[0] = ref->prior.mu0;
+    ref->kappa[0] = ref->prior.kappa0;
+    ref->alpha[0] = ref->prior.alpha0;
+    ref->beta[0] = ref->prior.beta0;
+    ref->n = len;
+}
+
+typedef struct
+{
+    const char *name;
+    size_t max_run;
+    double lambda;
+    double data_scale;
+    int shift_every;
+    int outlier_every;
+    bocpd_prior_t prior;
+} reference_case_t;
+
+/* Returns the largest L1 distance from the reference, or -1 on a hard failure */
+static double compare_with_reference(const reference_case_t *c, unsigned seed)
+{
+    static reference_t ref;
+    static double posterior[REF_CAPACITY + 1];
+    bocpd_asm_t cpd;
+
+    if (bocpd_ultra_init(&cpd, c->lambda, c->prior, c->max_run) != 0)
+        return -1.0;
+
+    reference_init(&ref, c->lambda, c->prior, cpd.capacity);
+    srand(seed);
+    randn_reset();
+
+    double worst = 0.0;
+    double level = 0.0;
+
+    for (int t = 0; t < 3000; t++)
+    {
+        if (c->shift_every && t > 0 && t % c->shift_every == 0)
+            level = level == 0.0 ? 5.0 : 0.0;
+
+        double x = randn(level, 1.0) * c->data_scale;
+        if (c->outlier_every && t % c->outlier_every == c->outlier_every - 1)
+            x = 50.0 * c->data_scale;
+
+        bocpd_ultra_step(&cpd, x);
+        reference_step(&ref, x);
+
+        size_t n = bocpd_ultra_get_posterior(&cpd, posterior, REF_CAPACITY + 1);
+        size_t longest = n > ref.n ? n : ref.n;
+        double l1 = 0.0;
+
+        for (size_t i = 0; i < longest; i++)
+            l1 += fabs((i < n ? posterior[i] : 0.0) - (i < ref.n ? ref.r[i] : 0.0));
+
+        if (l1 > worst)
+            worst = l1;
+
+        /* MAP can legitimately differ on a near tie, so compare what it points at */
+        double reported = cpd.map_runlength < ref.n ? ref.r[cpd.map_runlength] : 0.0;
+        double highest = 0.0;
+        for (size_t i = 0; i < ref.n; i++)
+            if (ref.r[i] > highest)
+                highest = ref.r[i];
+
+        if (fabs(cpd.p_changepoint - ref.p_changepoint) > 1e-6 ||
+            reported < highest - 1e-5)
+        {
+            printf("  %s: diverged at t=%d: p %.9f vs %.9f, MAP %zu holds %.9f of %.9f\n",
+                   c->name, t, cpd.p_changepoint, ref.p_changepoint,
+                   cpd.map_runlength, reported, highest);
+            bocpd_ultra_free(&cpd);
+            return -1.0;
+        }
+    }
+
+    bocpd_ultra_free(&cpd);
+    return worst;
+}
+
+/*
+ * Capacity 32 runs through every path that bookkeeping can break: stationary data
+ * reaches capacity at once and stays there, hypotheses age out on every step, and
+ * the state arrays are copied back up every 32 steps.
+ */
+static int test_matches_exact_reference(void)
+{
+    printf("=== Test: Matches Exact Reference ===\n");
+
+    const double max_l1 = 1e-4;
+    const bocpd_prior_t unit = {0.0, 1.0, 1.0, 1.0};
+    const bocpd_prior_t wide = {0.0, 1.0, 1.0, 1e12};
+    const bocpd_prior_t uneven = {-1.0, 5.0, 0.6, 3.0};
+    const reference_case_t cases[] = {
+        {"stationary at capacity", 32, 100.0, 1.0, 0, 0, unit},
+        {"stationary, long runs", 256, 250.0, 1.0, 0, 0, unit},
+        {"mean shifts", 256, 100.0, 1.0, 100, 0, unit},
+        {"50 sigma outliers", 64, 100.0, 1.0, 0, 97, unit},
+        {"data scale 1e6", 256, 100.0, 1e6, 100, 0, wide},
+        {"uneven prior", 128, 50.0, 1.0, 100, 0, uneven},
+    };
+    const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
+    int failed = 0;
+
+    for (size_t c = 0; c < n_cases; c++)
+    {
+        double worst = 0.0;
+
+        for (unsigned seed = 1; seed <= 3; seed++)
+        {
+            double l1 = compare_with_reference(&cases[c], 7000 + seed);
+            if (l1 < 0.0)
+            {
+                failed = 1;
+                worst = HUGE_VAL;
+                break;
+            }
+            if (l1 > worst)
+                worst = l1;
+        }
+
+        printf("  %-24s worst L1 %.2e\n", cases[c].name, worst);
+        if (worst > max_l1)
+            failed = 1;
+    }
+
+    if (failed)
+    {
+        printf("FAIL: posterior differs from the exact reference\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+static int test_posterior_accessor(void)
+{
+    printf("=== Test: Posterior Accessor ===\n");
+
+    enum { MAX_RUN = 64 };
+    bocpd_asm_t cpd;
+    bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+    double posterior[MAX_RUN];
+    double prefix[MAX_RUN];
+
+    if (bocpd_ultra_init(&cpd, 50.0, prior, MAX_RUN) != 0)
+    {
+        printf("FAIL: Could not initialize BOCPD\n\n");
+        return -1;
+    }
+
+    int ok = bocpd_ultra_get_posterior(&cpd, posterior, MAX_RUN) == 1 &&
+             posterior[0] == 1.0;
+
+    ok = ok && bocpd_ultra_get_posterior(NULL, posterior, MAX_RUN) == 0 &&
+         bocpd_ultra_get_posterior(&cpd, NULL, MAX_RUN) == 0;
+
+    srand(31337);
+    randn_reset();
+
+    for (int t = 0; ok && t < 1000; t++)
+    {
+        bocpd_ultra_step(&cpd, randn(t < 500 ? 0.0 : 4.0, 1.0));
+
+        size_t n = bocpd_ultra_get_posterior(&cpd, posterior, MAX_RUN);
+        double sum = 0.0;
+        size_t map = 0;
+
+        for (size_t i = 0; i < n; i++)
+        {
+            sum += posterior[i];
+            ok = ok && posterior[i] >= 0.0;
+            if (posterior[i] > posterior[map])
+                map = i;
+        }
+
+        ok = ok && n == cpd.active_len && fabs(sum - 1.0) < 1e-12 &&
+             map == cpd.map_runlength;
+
+        /* A short buffer gets the same values, just fewer of them */
+        size_t short_len = n / 2;
+        ok = ok && bocpd_ultra_get_posterior(&cpd, prefix, short_len) == short_len &&
+             memcmp(prefix, posterior, short_len * sizeof(double)) == 0;
+    }
+
+    bocpd_ultra_free(&cpd);
+
+    if (!ok)
+    {
+        printf("FAIL: accessor disagrees with the detector\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+static int same_outputs(const bocpd_asm_t *a, const bocpd_asm_t *b)
+{
+    return a->active_len == b->active_len && a->t == b->t &&
+           a->map_runlength == b->map_runlength &&
+           memcmp(&a->p_changepoint, &b->p_changepoint, sizeof(double)) == 0;
+}
+
+/*
+ * Pool detectors share one set of tables, and a reset clears nothing but the
+ * bookkeeping. Neither may change a result, so these are bit-exact comparisons.
+ * Running far past the capacity covers the copy-back as well.
+ */
+static int test_pool_and_reset_match_fresh(void)
+{
+    printf("=== Test: Pool And Reset Match A Fresh Detector ===\n");
+
+    bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+    bocpd_asm_t fresh;
+    bocpd_asm_t reused;
+    bocpd_pool_t pool;
+
+    if (bocpd_ultra_init(&fresh, 100.0, prior, 32) != 0 ||
+        bocpd_ultra_init(&reused, 100.0, prior, 32) != 0 ||
+        bocpd_pool_init(&pool, 3, 100.0, prior, 32) != 0)
+    {
+        printf("FAIL: Could not initialize detectors\n\n");
+        return -1;
+    }
+
+    /* Leave stale state behind, including a NaN, then wipe it */
+    srand(99);
+    randn_reset();
+    for (int t = 0; t < 500; t++)
+        bocpd_ultra_step(&reused, t == 250 ? NAN : randn(3.0, 2.0));
+    bocpd_ultra_reset(&reused);
+
+    int ok = 1;
+    srand(1234);
+    randn_reset();
+
+    for (int t = 0; ok && t < 2000; t++)
+    {
+        double x = randn(t / 300 % 2 ? 5.0 : 0.0, 1.0);
+
+        bocpd_ultra_step(&fresh, x);
+        bocpd_ultra_step(&reused, x);
+        ok = same_outputs(&fresh, &reused);
+
+        for (size_t d = 0; d < pool.n_detectors; d++)
+        {
+            bocpd_asm_t *det = bocpd_pool_get(&pool, d);
+            bocpd_ultra_step(det, x);
+            ok = ok && same_outputs(&fresh, det);
+        }
+    }
+
+    bocpd_ultra_free(&fresh);
+    bocpd_ultra_free(&reused);
+    bocpd_pool_free(&pool);
+
+    if (!ok)
+    {
+        printf("FAIL: outputs differ\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+/*
+ * A non-finite observation has to leave the detector working: every output stays
+ * a valid probability, and the observations after it are tracked as a new run.
+ */
+static int test_non_finite_input(void)
+{
+    printf("=== Test: Non-Finite Input ===\n");
+
+    enum { MAX_RUN = 1024, N_AFTER = 30 };
+    static double posterior[MAX_RUN];
+    const double bad_values[] = {NAN, INFINITY, -INFINITY, 1e300, -1e300};
+    const size_t n_bad = sizeof(bad_values) / sizeof(bad_values[0]);
+    bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+
+    for (size_t v = 0; v < n_bad; v++)
+    {
+        bocpd_asm_t cpd;
+
+        if (bocpd_ultra_init(&cpd, 250.0, prior, MAX_RUN) != 0)
+        {
+            printf("FAIL: Could not initialize BOCPD\n\n");
+            return -1;
+        }
+
+        srand(555);
+        randn_reset();
+
+        int ok = 1;
+        for (int t = 0; ok && t < 300 + 1 + N_AFTER; t++)
+        {
+            bocpd_ultra_step(&cpd, t == 300 ? bad_values[v] : randn(0.0, 1.0));
+
+            size_t n = bocpd_ultra_get_posterior(&cpd, posterior, MAX_RUN);
+            double sum = 0.0;
+            for (size_t i = 0; i < n; i++)
+                sum += posterior[i];
+
+            ok = cpd.p_changepoint >= 0.0 && cpd.p_changepoint <= 1.0 + 1e-12 &&
+                 fabs(sum - 1.0) < 1e-9;
+        }
+
+        size_t map = bocpd_ultra_get_map(&cpd);
+        bocpd_ultra_free(&cpd);
+
+        if (!ok || map < N_AFTER - 3 || map > N_AFTER + 3)
+        {
+            printf("FAIL: value %g left outputs valid=%d, MAP %zu, expected about %d\n\n",
+                   bad_values[v], ok, map, N_AFTER);
+            return -1;
+        }
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+/*
+ * Changing the units of the data, with the prior to match, changes nothing about
+ * the problem. Scaling x by s moves every log density by the same -ln(s), so the
+ * number of run lengths kept must not move with it.
+ */
+static int test_units_do_not_change_truncation(void)
+{
+    printf("=== Test: Units Do Not Change Truncation ===\n");
+
+    const double scales[] = {1e-6, 1.0, 1e6, 1e9};
+    const size_t n_scales = sizeof(scales) / sizeof(scales[0]);
+    double baseline = 0.0;
+    int ok = 1;
+
+    for (size_t q = 0; q < n_scales; q++)
+    {
+        double s = scales[q];
+        bocpd_prior_t prior = {0.0, 1.0, 1.0, s * s};
+        bocpd_asm_t cpd;
+
+        if (bocpd_ultra_init(&cpd, 250.0, prior, 1024) != 0)
+        {
+            printf("FAIL: Could not initialize BOCPD\n\n");
+            return -1;
+        }
+
+        srand(4242);
+        randn_reset();
+
+        double active_sum = 0.0;
+        const int n_obs = 5000;
+
+        for (int t = 0; t < n_obs; t++)
+        {
+            bocpd_ultra_step(&cpd, randn(t / 500 % 2 ? 6.0 : 0.0, 1.0) * s);
+            active_sum += (double)cpd.active_len;
+        }
+
+        bocpd_ultra_free(&cpd);
+
+        double mean_active = active_sum / n_obs;
+        printf("  scale %-8g mean active %.1f\n", s, mean_active);
+
+        if (s == 1.0)
+            baseline = mean_active;
+        else if (baseline > 0.0)
+            ok = ok && fabs(mean_active - baseline) < 0.01 * baseline;
+    }
+
+    if (!ok)
+    {
+        printf("FAIL: active length depends on the units of the data\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+static int test_invalid_config(void)
+{
+    printf("=== Test: Invalid Configuration ===\n");
+
+    const bocpd_prior_t good = {0.0, 1.0, 1.0, 1.0};
+    const bocpd_prior_t bad[] = {
+        {0.0, 0.0, 1.0, 1.0},
+        {0.0, -1.0, 1.0, 1.0},
+        {0.0, 1.0, 0.0, 1.0},
+        {0.0, 1.0, 1.0, 0.0},
+        {0.0, 1.0, 1.0, -1.0},
+        {0.0, 1.0, NAN, 1.0},
+    };
+    const size_t n_bad = sizeof(bad) / sizeof(bad[0]);
+    bocpd_asm_t cpd;
+    bocpd_pool_t pool;
+    int ok = 1;
+
+    for (size_t i = 0; i < n_bad; i++)
+    {
+        ok = ok && bocpd_ultra_init(&cpd, 100.0, bad[i], 64) == -1;
+        ok = ok && bocpd_pool_init(&pool, 4, 100.0, bad[i], 64) == -1;
+    }
+
+    ok = ok && bocpd_ultra_init(&cpd, 0.0, good, 64) == -1;
+    ok = ok && bocpd_ultra_init(&cpd, 100.0, good, 8) == -1;
+
+    if (!ok)
+    {
+        printf("FAIL: an invalid configuration was accepted\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
 /* Bit n is set once a detector has run with its locals at 16*n mod 32. */
 static unsigned stack_offsets_seen = 0;
 
@@ -645,6 +1164,12 @@ int main(void)
     failures += (test_mean_shift() != 0);
     failures += (test_run_length_after_shift() != 0);
     failures += (test_stationary_data() != 0);
+    failures += (test_matches_exact_reference() != 0);
+    failures += (test_posterior_accessor() != 0);
+    failures += (test_pool_and_reset_match_fresh() != 0);
+    failures += (test_non_finite_input() != 0);
+    failures += (test_units_do_not_change_truncation() != 0);
+    failures += (test_invalid_config() != 0);
 
     /* Single detector throughput */
     benchmark_throughput();

@@ -1,7 +1,7 @@
 /**
  * @file bocpd_asm.h
  * @brief Ultra-Optimized Bayesian Online Changepoint Detection - Public API
- * @version 3.3 - Native Interleaved Layout with AVX2 Intrinsics
+ * @version 4.0 - Single-Pass Core
  *
  * =============================================================================
  * OVERVIEW
@@ -13,9 +13,9 @@
  *
  * KEY FEATURES:
  * - AVX2 SIMD acceleration (processes 4 run lengths per iteration)
- * - Native interleaved memory layout (eliminates per-step data transformation)
+ * - Single pass per observation: one log and one exp per run length, no lgamma
  * - Pool allocator for multi-detector scenarios (10,000+ detectors)
- * - About 5.5 ns per active run length per observation on a modern Intel CPU
+ * - About 1.5 ns per active run length per observation on a modern Intel CPU
  *
  * =============================================================================
  * QUICK START
@@ -124,7 +124,7 @@
  * MAX RUN LENGTH:
  * - Set to maximum expected segment length + safety margin
  * - Will be rounded up to next power of 2
- * - Memory usage: ~2KB per detector per 256 max run length
+ * - Memory usage: about 25 KB per detector per 256 max run length (17 KB in a pool)
  *
  * =============================================================================
  * INTERPRETING OUTPUT
@@ -141,26 +141,37 @@
  *   - Sudden drop to 0 indicates detected changepoint
  *   - Gradual increase during stable periods
  *
- * r[] array (double*):
+ * bocpd_ultra_get_posterior():
  *   Full probability distribution over run lengths.
- *   - r[0] = probability run length is 0 (just had changepoint)
- *   - r[k] = probability run length is k
- *   - Sum of r[0..active_len-1] ≈ 1.0
+ *   - out[0] = probability run length is 0 (changepoint at this observation)
+ *   - out[k] = probability run length is k
+ *   - Entries sum to 1
+ *
+ * RUN LENGTHS:
+ *   Run length k means k observations in the current run. After the first
+ *   observation the detector holds two hypotheses: that observation either
+ *   started a run (run length 1) or was followed by a changepoint (run length 0).
+ *
+ * NON-FINITE OBSERVATIONS:
+ *   A NaN or infinity discards all history. Every existing run absorbs it and
+ *   gets almost no probability from then on, so the detector carries on as
+ *   though a changepoint had just happened. Filter them first if a missing value
+ *   should not count as one.
  *
  * =============================================================================
  * PERFORMANCE NOTES
  * =============================================================================
  *
- * THROUGHPUT (Intel i9-14900KF, one core):
- * - 64 active run lengths: ~1.7M observations/second
- * - 1000 active run lengths: ~190K observations/second
+ * THROUGHPUT (Intel i9-14900KF, one P-core):
+ * - 64 active run lengths: ~8M observations/second
+ * - 1000 active run lengths: ~650K observations/second
  *
  * MEMORY:
- * - Per detector: ~2KB base + ~8 bytes per max_run_length
- * - Pool overhead: Minimal (single allocation, shared metadata)
+ * - Per detector: 64 bytes per capacity slot for state
+ * - Tables: 32 bytes per capacity slot, one copy shared by a whole pool
  *
  * LATENCY:
- * - bocpd_ultra_step: ~0.6us at 64 active run lengths, ~5us at 1000
+ * - bocpd_ultra_step: ~0.12us at 64 active run lengths, ~1.5us at 1000
  * - Scales with active_len (truncated for negligible probabilities)
  *
  * SIMD REQUIREMENTS:
@@ -177,7 +188,7 @@
  * THREAD SAFETY
  * =============================================================================
  *
- * - Different detectors: Thread-safe (no shared mutable state)
+ * - Different detectors: Thread-safe (the tables a pool shares are read-only)
  * - Same detector: NOT thread-safe (use external synchronization)
  * - Pool operations: Thread-safe for bocpd_pool_get() with different indices
  *
@@ -216,82 +227,6 @@ extern "C" {
 #include <stdlib.h>
 #define aligned_free(ptr) free(ptr)
 #endif
-
-/*=============================================================================
- * V3 INTERLEAVED BLOCK LAYOUT
- *=============================================================================
- *
- * MOTIVATION:
- * -----------
- * SIMD (AVX2) processes 4 doubles simultaneously. If parameters are stored
- * in separate arrays (μ[], C1[], C2[], ...), loading 4 values of each
- * parameter requires 4 separate gather operations — expensive!
- *
- * SOLUTION: INTERLEAVED "SUPERBLOCKS"
- * -----------------------------------
- * Store 4 consecutive run lengths' parameters together in a 256-byte block.
- * Each aligned load (vmovapd) fetches one parameter for 4 run lengths.
- *
- * MEMORY LAYOUT (256-byte superblock for run lengths [4k, 4k+1, 4k+2, 4k+3]):
- *
- *   Offset   Size   Field     Purpose                        Used By
- *   ─────────────────────────────────────────────────────────────────────
- *   0        32B    μ[0:3]    Posterior means                Prediction
- *   32       32B    C1[0:3]   Student-t normalization        Prediction
- *   64       32B    C2[0:3]   Student-t exponent (α+0.5)     Prediction
- *   96       32B    inv_ssn   Precomputed 1/(σ²ν)            Prediction
- *   ─────────────────────────────────────────────────────────────────────
- *   128      32B    κ[0:3]    Pseudo-count                   Update
- *   160      32B    α[0:3]    Shape parameter                Update
- *   192      32B    β[0:3]    Rate parameter                 Update
- *   224      32B    ss_n      Sample count (ν = 2α)          Update
- *   ─────────────────────────────────────────────────────────────────────
- *   Total:   256B = 4 cache lines = 32 doubles
- *
- * WHY THIS ORDER:
- * ---------------
- * The prediction step (hot loop) only needs μ, C1, C2, inv_ssn — the first
- * 128 bytes (2 cache lines). By placing these first, we maximize cache
- * efficiency and avoid polluting the cache with update parameters.
- *
- * The update step needs all 8 fields but runs less frequently.
- *
- * ADDRESSING:
- * -----------
- * For run length index i:
- *   block_index = i / 4
- *   lane        = i % 4  (which of the 4 elements within the block)
- *   byte_offset = block_index * 256 + field_offset + lane * 8
- *
- * For SIMD (loads 4 consecutive run lengths at once):
- *   byte_offset = block_index * 256 + field_offset
- *   (vmovapd loads all 4 lanes in one instruction)
- *
- *============================================================================*/
-
-/** @name Superblock Size Constants */
-/** @{ */
-#define BOCPD_IBLK_BYTES     256    /**< Total bytes per superblock */
-#define BOCPD_IBLK_DOUBLES   32     /**< Doubles per superblock: 256/8 = 32 */
-#define BOCPD_IBLK_ELEMS     4      /**< Run lengths per superblock */
-#define BOCPD_IBLK_STRIDE    256    /**< Byte stride between superblocks */
-/** @} */
-
-/** @name Field Byte Offsets Within Superblock
- *
- * Use these with IBLK_GET_* and IBLK_SET_* macros for scalar access,
- * or directly for SIMD loads.
- */
-/** @{ */
-#define BOCPD_IBLK_MU        0      /**< Posterior mean μ */
-#define BOCPD_IBLK_C1        32     /**< Student-t constant C1 */
-#define BOCPD_IBLK_C2        64     /**< Student-t exponent C2 = α + 0.5 */
-#define BOCPD_IBLK_INV_SSN   96     /**< Inverse scale: 1/(ν×σ²) */
-#define BOCPD_IBLK_KAPPA     128    /**< Pseudo-count κ */
-#define BOCPD_IBLK_ALPHA     160    /**< Shape parameter α */
-#define BOCPD_IBLK_BETA      192    /**< Rate parameter β */
-#define BOCPD_IBLK_SS_N      224    /**< Sample count (observation count in run) */
-/** @} */
 
 /*=============================================================================
  * PRIOR PARAMETERS
@@ -354,25 +289,23 @@ typedef struct bocpd_prior {
  *
  * This structure holds all state for a single BOCPD detector.
  *
- * MEMORY LAYOUT:
- * The detector allocates a single "mega-block" containing:
- *   1. interleaved[0] — Ping buffer for posterior parameters
- *   2. interleaved[1] — Pong buffer for posterior parameters
- *   3. r[]            — Current run-length probability distribution
- *   4. r_scratch[]    — Scratch buffer for probability updates
+ * WHAT IS STORED:
+ * A run of c observations has κ = κ₀ + c and α = α₀ + c/2 whatever the data was,
+ * so anything depending only on those is a table indexed by c, built once per
+ * prior. Per run length, only μ, β, ln β and the weight remain.
  *
- * All allocations are 64-byte aligned for AVX2 and cache efficiency.
+ * WHERE IT LIVES:
+ * Run length i is at index head + i of each state array. A step grows every run
+ * by moving the head down one slot, leaving the data where it is.
  *
- * PING-PONG BUFFERING:
- * The algorithm reads from run length r and writes to r+1. Using two
- * buffers prevents read-after-write hazards:
- *   - cur_buf indicates which buffer holds current posteriors
- *   - After each step, cur_buf flips (0→1 or 1→0)
+ * READ ONLY THE PUBLIC OUTPUTS:
+ * The weights are unnormalized and offset by the head, so read the distribution
+ * through bocpd_ultra_get_posterior(). Fields under "Internal" may change.
  *
  *============================================================================*/
 
 /**
- * @brief BOCPD detector with native interleaved buffer layout.
+ * @brief BOCPD detector.
  *
  * This structure is typically stack-allocated by the caller, then
  * initialized with bocpd_ultra_init(). The internal buffers are
@@ -387,73 +320,66 @@ typedef struct bocpd_asm {
     /*-------------------------------------------------------------------------
      * Configuration (set once at init, read-only thereafter)
      *------------------------------------------------------------------------*/
-    
+
     size_t capacity;       /**< Maximum run length (rounded to power of 2).
                                 Memory allocated for this many run lengths. */
-    
+
     double hazard;         /**< Hazard rate H = 1/λ. Probability of changepoint
                                 at each timestep. Typically 0.001 to 0.1. */
-    
+
     double one_minus_h;    /**< Precomputed 1 - H. Used in growth probability:
                                 growth = P(continue) = (1-H) × joint_prob */
-    
-    double trunc_thresh;   /**< Truncation threshold (default 1e-6). Run lengths
-                                with probability below this are dropped. */
-    
+
+    double trunc_thresh;   /**< Truncation threshold (default 1e-6). Trailing run
+                                lengths with probability below this are dropped. */
+
     bocpd_prior_t prior;   /**< Prior parameters. Copied at init time. */
-    
+
     /*-------------------------------------------------------------------------
-     * Precomputed Prior Values (avoid redundant lgamma computation)
+     * Outputs (updated after each bocpd_ultra_step)
      *------------------------------------------------------------------------*/
-    
-    double prior_lgamma_alpha;     /**< ln(Γ(α₀)), precomputed at init */
-    double prior_lgamma_alpha_p5;  /**< ln(Γ(α₀ + 0.5)), precomputed at init */
-    
-    /*-------------------------------------------------------------------------
-     * Ping-Pong Buffer State
-     *------------------------------------------------------------------------*/
-    
-    int cur_buf;           /**< Current buffer index (0 or 1). 
-                                Use BOCPD_CUR_BUF() macro for access. */
-    
-    size_t active_len;     /**< Number of active run lengths. Grows with t,
-                                but bounded by capacity and truncation. */
-    
-    double *interleaved[2]; /**< Ping-pong parameter buffers.
-                                 Each is an array of 256-byte superblocks.
-                                 interleaved[cur_buf] = current posteriors
-                                 interleaved[1-cur_buf] = next posteriors */
-    
-    /*-------------------------------------------------------------------------
-     * Run-Length Probability Distribution
-     *------------------------------------------------------------------------*/
-    
-    double *r;             /**< Current probability distribution P(run_length).
-                                r[i] = probability that run length equals i.
-                                Sum of r[0..active_len-1] ≈ 1.0 */
-    
-    double *r_scratch;     /**< Scratch buffer for probability updates.
-                                Same size as r[], used during step. */
-    
-    /*-------------------------------------------------------------------------
-     * Output State (updated after each bocpd_ultra_step)
-     *------------------------------------------------------------------------*/
-    
+
+    size_t active_len;     /**< Number of active run lengths, 1 before the first
+                                observation. Bounded by capacity and truncation. */
+
     size_t t;              /**< Current timestep (observation count). */
-    
+
     size_t map_runlength;  /**< MAP (Maximum A Posteriori) run length.
                                 The most likely current run length. */
-    
-    double p_changepoint;  /**< Changepoint probability: sum of r[0..4].
+
+    double p_changepoint;  /**< Changepoint probability: P(run length ≤ 4).
                                 High value (>0.5) indicates recent changepoint. */
-    
+
+    /*-------------------------------------------------------------------------
+     * Internal: per-count tables, indexed by observation count. Read-only, and
+     * shared by every detector in a pool.
+     *------------------------------------------------------------------------*/
+
+    const double *tbl_log_norm;   /**< ln Γ(α+½) - ln Γ(α) - ½·ln(2π(κ+1)/κ) */
+    const double *tbl_alpha;      /**< α */
+    const double *tbl_beta_gain;  /**< κ / (2(κ+1)), scales z² in the β update */
+    const double *tbl_mu_gain;    /**< 1 / (κ+1), scales z in the μ update */
+
+    /*-------------------------------------------------------------------------
+     * Internal: per-hypothesis state, indexed by head + run length
+     *------------------------------------------------------------------------*/
+
+    double *mu;            /**< Posterior mean. */
+    double *beta;          /**< Posterior rate. */
+    double *ln_beta;       /**< ln(beta), carried over from the previous step. */
+    double *weight;        /**< Unnormalized run-length probability. */
+
+    size_t head;           /**< Array index of run length 0. */
+    double inv_total;      /**< 1 / sum of the active weights. */
+    double ln_beta0;       /**< ln(prior.beta0), for each new hypothesis. */
+
     /*-------------------------------------------------------------------------
      * Memory Management
      *------------------------------------------------------------------------*/
-    
+
     void *mega;            /**< Single allocation holding all buffers.
                                 NULL for pool-allocated detectors. */
-    
+
     size_t mega_bytes;     /**< Size of mega allocation in bytes.
                                 0 for pool-allocated detectors. */
 
@@ -472,29 +398,9 @@ typedef struct bocpd_asm {
      * time in bocpd_ultra_opt_asm.c.
      *------------------------------------------------------------------------*/
 
-    uint8_t reserved_pad[24];
+    uint8_t reserved_pad[56];
 
 } bocpd_asm_t;
-
-/*=============================================================================
- * BUFFER ACCESS MACROS
- *=============================================================================
- *
- * These macros provide safe access to the ping-pong buffers.
- *
- * USAGE:
- *   double *current = BOCPD_CUR_BUF(detector);   // Read from here
- *   double *next    = BOCPD_NEXT_BUF(detector);  // Write to here
- *
- * After bocpd_ultra_step(), the buffers are swapped internally.
- *
- *============================================================================*/
-
-/** @brief Get pointer to CURRENT posterior buffer (for reading). */
-#define BOCPD_CUR_BUF(b)  ((b)->interleaved[(b)->cur_buf])
-
-/** @brief Get pointer to NEXT posterior buffer (for writing). */
-#define BOCPD_NEXT_BUF(b) ((b)->interleaved[1 - (b)->cur_buf])
 
 /*=============================================================================
  * POOL ALLOCATOR
@@ -513,7 +419,9 @@ typedef struct bocpd_asm {
  *   +------------------------------------------------------------------+
  *   | bocpd_asm_t[0] | bocpd_asm_t[1] | ... | bocpd_asm_t[n-1]         |
  *   +------------------------------------------------------------------+
- *   | detector 0 data buffers | detector 1 data buffers | ...         |
+ *   | tables, one read-only copy shared by every detector              |
+ *   +------------------------------------------------------------------+
+ *   | detector 0 state arrays | detector 1 state arrays | ...         |
  *   +------------------------------------------------------------------+
  *
  * IMPORTANT: Pool detectors have mega = NULL. Do NOT call bocpd_ultra_free()
@@ -551,7 +459,8 @@ typedef struct bocpd_pool {
  * @param prior          Prior distribution parameters
  * @param max_run_length Maximum run length to track (rounded to power of 2)
  *
- * @return 0 on success, -1 on failure (invalid params or allocation failure)
+ * @return 0 on success, -1 on failure: hazard_lambda, kappa0, alpha0 or beta0
+ *         not positive, max_run_length below 16, or allocation failure
  *
  * @note max_run_length should be larger than the longest expected segment.
  *       Memory usage scales linearly with max_run_length.
@@ -584,11 +493,10 @@ void bocpd_ultra_reset(bocpd_asm_t *b);
 /**
  * @brief Process a single observation.
  *
- * This is the main entry point. Each call:
- *   1. Computes predictive probabilities for all active run lengths
- *   2. Updates the run-length probability distribution
- *   3. Updates posterior parameters
- *   4. Updates p_changepoint and map_runlength
+ * This is the main entry point. In one pass over the active run lengths, each
+ * call computes the predictive probabilities, updates the run-length
+ * distribution and updates the posterior parameters, then refreshes
+ * active_len, p_changepoint and map_runlength.
  *
  * @param b  Pointer to detector (NULL-safe)
  * @param x  New observation value
@@ -596,6 +504,18 @@ void bocpd_ultra_reset(bocpd_asm_t *b);
  * @note After this call, check b->p_changepoint for changepoint probability.
  */
 void bocpd_ultra_step(bocpd_asm_t *b, double x);
+
+/**
+ * @brief Copy the normalized run-length distribution.
+ *
+ * @param b        Pointer to detector
+ * @param out      Receives P(run length = i) at out[i]
+ * @param max_len  Number of entries out can hold. active_len is always enough.
+ *
+ * @return Number of entries written, the smaller of max_len and active_len.
+ *         0 if b or out is NULL.
+ */
+size_t bocpd_ultra_get_posterior(const bocpd_asm_t *b, double *out, size_t max_len);
 
 /*=============================================================================
  * CONVENIENCE ACCESSORS

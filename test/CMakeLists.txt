@@ -73,6 +73,11 @@ add_library(bocpd_asm STATIC
 target_include_directories(bocpd_asm PUBLIC ${ASM_DIR})
 target_compile_options(bocpd_asm PRIVATE ${BOCPD_COMPILE_FLAGS})
 
+# The tables are built with log() and lgamma()
+if(NOT WIN32)
+    target_link_libraries(bocpd_asm PUBLIC m)
+endif()
+
 #===============================================================================
 # Test Executables
 #===============================================================================

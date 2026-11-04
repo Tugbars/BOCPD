@@ -656,18 +656,14 @@ static void print_summary(void)
     printf("\n");
     printf("  OPTIMIZATIONS IMPLEMENTED:\n");
     printf("\n");
-    printf("  [V3] Native Interleaved Layout\n");
-    printf("      - Eliminated O(n) build_interleaved() copy per step\n");
-    printf("      - 256-byte superblocks with prediction + update params\n");
-    printf("      - AVX2 permute+blend for shifted stores\n");
-    printf("\n");
-    printf("  [General] Ping-Pong Double Buffering\n");
-    printf("      - Zero memmove operations\n");
-    printf("      - Implicit +1 shift via buffer swap\n");
+    printf("  [V4] Single-Pass Core\n");
+    printf("      - Prediction and posterior update fused into one loop\n");
+    printf("      - One log and one exp per run length, no lgamma per step\n");
+    printf("      - Hypotheses stay in place; the head moves, not the data\n");
     printf("\n");
     printf("  [General] Pool Allocator\n");
     printf("      - Single malloc for all detectors\n");
-    printf("      - Cache-friendly sequential layout\n");
+    printf("      - One shared copy of the per-count tables\n");
     printf("\n");
 }
 

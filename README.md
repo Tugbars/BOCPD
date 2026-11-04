@@ -37,6 +37,10 @@ BOCPD maintains a probability distribution over "run lengths" — time since the
 
 ## Performance
 
+> **V4.0:** the single-pass core ran about 3-5× faster per step than V3.3 in a same-machine
+> comparison, roughly 1.5 ns per active run length. The tables below and the Benchmark
+> Results above are still V3.3 figures until they are re-measured on a quiet machine.
+
 Measured on an Intel Core i9-14900KF pinned to one P-core, GCC 15, `-O3 -march=native`.
 
 Cost is about 5.5 ns per active run length, so throughput depends on how long runs
@@ -77,6 +81,10 @@ while short streams stay fast because few run lengths exist yet.
 ---
 
 ## Architecture
+
+> The Architecture and Optimizations sections below describe V3.3. V4.0 replaced the
+> interleaved layout, ping-pong buffers, shifted stores and per-step lgamma with a single
+> pass; the design is documented at the top of `asm/bocpd_ultra_opt_asm.c`.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -419,11 +427,13 @@ bocpd_pool_free(&pool);
 
 | Capacity | Memory | Notes |
 |----------|--------|-------|
-| 64 | ~18 KB | Minimum practical |
-| 256 | ~38 KB | Low-latency trading |
-| 512 | ~74 KB | General use |
-| 1024 | ~148 KB | Long regimes |
-| 2048 | ~296 KB | Extended analysis |
+| 64 | ~7 KB | Minimum practical |
+| 256 | ~25 KB | Low-latency trading |
+| 512 | ~50 KB | General use |
+| 1024 | ~99 KB | Long regimes |
+| 2048 | ~197 KB | Extended analysis |
+
+A third of this is tables, and a pool shares one copy between all its detectors.
 
 ---
 
@@ -469,10 +479,21 @@ For trading systems where wrong signals cost real money, correct inference is wo
 | V2 | 525K obs/sec | Ping-pong buffers, AVX2 kernel |
 | V3 | 1.5M obs/sec | Native interleaved layout |
 | V3.2 | 5.14M obs/sec | Optimized ASM kernel, pool allocator |
-| **V3.3** | **194K-864K obs/sec** | Removed ASM (no faster than intrinsics), fixed diverging log1p |
+| V3.3 | 194K-864K obs/sec | Removed ASM (no faster than intrinsics), fixed diverging log1p |
+| **V4.0** | **about 3-5× V3.3** | Single-pass core, unit-independent truncation |
 
 Figures before V3.3 are not comparable. A diverging log1p kept collapsing the detector
 to about 60 run lengths, so it did far less work than a correct detector does.
+
+### Upgrading to V4.0
+
+- `detector.r` is gone. Read the distribution with `bocpd_ultra_get_posterior()`.
+- The interleaved-layout macros (`BOCPD_IBLK_*`, `BOCPD_CUR_BUF`) are gone.
+- The first observation goes through the normal update, so run length k now means exactly
+  k observations: `map_runlength` reads one higher than before on a run from the start.
+- `active_len` is 1 before the first observation, not 0.
+- `bocpd_ultra_init()` and `bocpd_pool_init()` reject a non-positive `kappa0`, `alpha0` or `beta0`.
+- The library now needs libm. CMake links it for you.
 
 ---
 
