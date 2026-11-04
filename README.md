@@ -2,7 +2,7 @@
 
 **Bayesian Online Change Point Detection — AVX2 Optimized**
 
-A production-grade C implementation of Adams & MacKay (2007) BOCPD, engineered for sub-microsecond latency in high-frequency trading systems.
+A production-grade C implementation of Adams & MacKay (2007) BOCPD, engineered for low latency in high-frequency trading systems.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C Standard](https://img.shields.io/badge/C-C11-green.svg)](https://en.wikipedia.org/wiki/C11_(C_standard_revision))
@@ -19,7 +19,7 @@ BOCPD maintains a probability distribution over "run lengths" — time since the
 | Method | Latency | Detects | Online |
 |--------|---------|---------|--------|
 | CUSUM | ~100ns | Mean shift | ✓ |
-| **BOCPD** | **~0.19µs** | **Mean + Variance** | **✓** |
+| **BOCPD** | **~1-5µs** | **Mean + Variance** | **✓** |
 | HMM | ~50µs | Regimes | ✓ |
 | Offline CPD | ~10ms | All | ✗ |
 
@@ -27,40 +27,43 @@ BOCPD maintains a probability distribution over "run lengths" — time since the
 
 | Configuration | Throughput | Latency |
 |---------------|------------|---------|
-| Single detector | 2.43M obs/sec | 0.41 µs |
-| Stationary data (100K) | 1.87M obs/sec | 0.53 µs |
-| With changepoints (100K) | 5.14M obs/sec | 0.19 µs |
-| Pool (100 instruments) | 3.03M obs/sec | 0.33 µs |
-| Large scale (380 instruments) | 2.12M obs/sec | 0.47 µs |
-| **Peak throughput** | **5.14M obs/sec** | **0.19 µs** |
+| Single detector | 864K obs/sec | 1.16 µs |
+| Stationary data (100K) | 194K obs/sec | 5.2 µs |
+| With changepoints (100K) | 208K obs/sec | 4.8 µs |
+| Pool (100 instruments) | 2.13M obs/sec | 0.47 µs |
+| Large scale (380 instruments) | 771K obs/sec | 1.30 µs |
 
 ---
 
 ## Performance
 
-Measured on Intel Core i9, GCC/MSVC, `-O3 -mavx2 -mfma`:
+Measured on an Intel Core i9-14900KF pinned to one P-core, GCC 15, `-O3 -march=native`.
 
-### V3.2 Native Interleaved Layout + AVX2 ASM Kernel
+Cost is about 5.5 ns per active run length, so throughput depends on how long runs
+get. Stationary data keeps nearly every run length alive and fills `max_run_length`,
+while short streams stay fast because few run lengths exist yet.
+
+### V3.3 Native Interleaved Layout + AVX2 Intrinsics
 
 | Test Scenario | Throughput | Latency | Speedup vs Naive |
 |---------------|------------|---------|------------------|
-| Single detector | 2.43M obs/sec | 0.41 µs | 46.4× |
-| Stationary data (100K obs) | 1.87M obs/sec | 0.53 µs | 36× |
-| With changepoints (100K obs) | 5.14M obs/sec | 0.19 µs | 99× |
-| Multi-detector pool (100) | 3.03M obs/sec | 0.33 µs | 17.4× |
-| Large scale (380 × 500) | 2.12M obs/sec | 0.47 µs | — |
+| Single detector | 864K obs/sec | 1.16 µs | 6.4× |
+| Stationary data (100K obs) | 194K obs/sec | 5.2 µs | — |
+| With changepoints (100K obs) | 208K obs/sec | 4.8 µs | — |
+| Multi-detector pool (100) | 2.13M obs/sec | 0.47 µs | 4.8× |
+| Large scale (380 × 500) | 771K obs/sec | 1.30 µs | — |
 
 ### Scaling by max_run_length
 
 | max_run | Throughput | avg_active |
 |---------|------------|------------|
-| 64 | 2.26M obs/sec | 41.3 |
-| 128 | 1.90M obs/sec | 53.1 |
-| 256 | 1.84M obs/sec | 56.5 |
-| 512 | 1.69M obs/sec | 61.4 |
-| 1024 | 1.69M obs/sec | 62.8 |
-| 2048 | 1.87M obs/sec | 56.0 |
-| 4096 | 1.72M obs/sec | 61.2 |
+| 64 | 1.73M obs/sec | 64.0 |
+| 128 | 1.03M obs/sec | 128.0 |
+| 256 | 617K obs/sec | 251.5 |
+| 512 | 351K obs/sec | 490.9 |
+| 1024 | 186K obs/sec | 980.0 |
+| 2048 | 102K obs/sec | 1835.3 |
+| 4096 | 65K obs/sec | 2846.6 |
 
 ### vs Reference Implementations
 
@@ -68,9 +71,8 @@ Measured on Intel Core i9, GCC/MSVC, `-O3 -mavx2 -mfma`:
 |----------------|------------|----------|
 | Python (numpy) | ~1.2K obs/sec | 1× |
 | Rust (changepoint) | ~22K obs/sec | 18× |
-| Naive C | 52K obs/sec | 43× |
-| **BOCPD Ultra V3.2** | **2.43M obs/sec** | **2,025×** |
-| **Peak (with changepoints)** | **5.14M obs/sec** | **4,283×** |
+| Naive C | 136K obs/sec | 113× |
+| **BOCPD Ultra V3.3** | **864K obs/sec** | **720×** |
 
 ---
 
@@ -78,7 +80,7 @@ Measured on Intel Core i9, GCC/MSVC, `-O3 -mavx2 -mfma`:
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                    BOCPD Ultra V3.2                             │
+│                    BOCPD Ultra V3.3                             │
 ├─────────────────────────────────────────────────────────────────┤
 │  Custom lgamma (Lanczos + Stirling)                             │
 │  ├─ Replaces slow libm lgamma() (~100 cycles → ~15 cycles)     │
@@ -95,12 +97,10 @@ Measured on Intel Core i9, GCC/MSVC, `-O3 -mavx2 -mfma`:
 │  ├─ Zero memmove operations                                    │
 │  └─ Implicit +1 shift via buffer swap                          │
 ├─────────────────────────────────────────────────────────────────┤
-│  AVX2 ASM Kernel                                                │
-│  ├─ 8 elements/iteration (2 blocks × 4 lanes)                  │
-│  ├─ Interleaved Block A/B for ILP                              │
-│  ├─ Estrin polynomial evaluation (reduced latency)             │
-│  ├─ IEEE-754 exponent bit manipulation                         │
-│  └─ bsr-based truncation (no branch mispredicts)               │
+│  AVX2 Intrinsics                                                │
+│  ├─ 4 elements/iteration                                        │
+│  ├─ Estrin polynomial evaluation (reduced latency)              │
+│  └─ IEEE-754 exponent bit manipulation                          │
 ├─────────────────────────────────────────────────────────────────┤
 │  Pool Allocator                                                 │
 │  ├─ Single malloc for N detectors                              │
@@ -158,7 +158,7 @@ P(r<5):  .9  .5  .3  .2  .1  .1  .1  .1  .1  .8  .6  .4
 
 ## Optimizations
 
-This section details the engineering that achieves **5.14M obs/sec peak throughput**.
+This section details the engineering behind the detector's throughput.
 
 ### Custom lgamma Implementation (2× Speedup)
 
@@ -284,17 +284,22 @@ vblendpd    ymm_k1, ymm_exist_k1, ymm_rot, 0b0001  ; block k+1: lane 0
 
 ### Polynomial Approximations
 
-#### log1p via Horner's Method
+#### log(1+t) via the Full-Range Log
 
 The Student-t log-pdf requires log(1 + t) where t = z²/σ²ν.
-```
-log(1+t) ≈ t · (c₁ + t·(c₂ + t·(c₃ + t·(c₄ + t·(c₅ + t·c₆)))))
 
-Coefficients (Taylor series):
-  c₁ = 1, c₂ = -1/2, c₃ = 1/3, c₄ = -1/4, c₅ = 1/5, c₆ = -1/6
+t has no upper bound, because an outlier can make it arbitrarily large, so a Taylor
+series in t cannot be used. It diverges past t = 1, and a truncated one goes negative
+and makes outliers look near-certain. Instead, 1 + t is split into exponent and mantissa:
+```
+1 + t = 2^e · m, with m in [1, 2)
+
+log(1+t) = e·ln2 + 2·s·(1 + s²/3 + s⁴/5 + s⁶/7 + s⁸/9),  s = (m-1)/(m+1)
 ```
 
-Horner's method: 6 FMAs, fully pipelined, ~15 cycles vs ~100 for libm log().
+s stays below 1/3 for every t, so the series is accurate across the whole range.
+Rounding in 1 + t loses very small t, which is harmless because ln(p) only needs
+absolute accuracy.
 
 #### exp via Estrin's Scheme
 
@@ -335,115 +340,6 @@ vpsllq      ymm0, ymm0, 52       ; shift to exponent field
 ```
 
 Direct bit manipulation: 4 integer ops vs expensive floating-point pow().
-
-### SIMD Strategy: Dual-Block Processing
-
-**Problem:** Single 4-wide AVX2 block leaves FMA units underutilized during memory latency.
-
-**Solution:** Process 8 elements per iteration as two 4-wide blocks:
-```
-Block addressing (V3 layout):
-  Block A: byte_offset = (i / 4) * 256
-  Block B: byte_offset = (i / 4) * 256 + 256
-
-Iteration structure:
-  Block A: load → z² → t → log1p → exp → update → store
-  Block B: load → z² → t → log1p → exp → update → store
-  Advance: i += 8, idx_vec += 8
-```
-
-### Optimized Horizontal Operations
-
-**Problem:** `vhaddpd` is slow (high latency, limited ports).
-
-**Solution:** Use `vunpckhpd + vaddsd`:
-```asm
-; Reduce [a, b, c, d] → a+b+c+d
-vextractf128 xmm0, ymm12, 1        ; [c, d]
-vaddpd       xmm0, xmm0, xmm12     ; [a+c, b+d]
-vunpckhpd    xmm1, xmm0, xmm0      ; [b+d, b+d]
-vaddsd       xmm0, xmm0, xmm1      ; a+b+c+d
-```
-
-### Truncation via BSR
-
-**Problem:** Chain of `bt` (bit test) instructions is slow.
-
-**Solution:** Single `bsr` (bit scan reverse) finds highest set bit:
-```asm
-vcmppd      ymm0, ymm_growth, ymm_thresh, 14
-vmovmskpd   eax, ymm0
-test        eax, eax
-jz          .skip
-bsr         ecx, eax              ; Find highest set bit
-lea         rbx, [rsi + rcx + 1]  ; last_valid = i + bit + 1
-```
-
-### Running Index Vectors
-
-**Problem:** Broadcasting loop counter is expensive:
-```c
-// Old: 2 µops, 3-cycle latency per iteration
-__m256i idx = _mm256_set1_epi64x(i);
-idx = _mm256_add_epi64(idx, offset_vec);
-```
-
-**Solution:** Maintain running index vectors:
-```asm
-; Setup (once):
-vmovapd  ymm15, [1.0, 2.0, 3.0, 4.0]   ; idx_vec_A
-vmovapd  ymm_b, [5.0, 6.0, 7.0, 8.0]   ; idx_vec_B (on stack)
-
-; Per iteration (1 µop each):
-vaddpd   ymm15, ymm15, ymm7            ; ymm7 = [8,8,8,8]
-vaddpd   ymm3, [stack], ymm7
-vmovapd  [stack], ymm3
-```
-
----
-
-## Assembly Kernel Architecture
-
-Hand-written AVX2 kernel optimized for modern x86-64:
-
-### Register Allocation (AVX2: 16 YMM registers)
-```
-Dedicated constants:
-  ymm12 = threshold
-  ymm13 = 1-h
-  ymm14 = h (hazard rate)
-  ymm15 = x (observation, broadcast)
-
-Accumulators:
-  ymm9  = max_growth_B
-  ymm10 = max_growth_A
-  ymm11 = r0 accumulator
-
-Scratch (reused per block):
-  ymm0-8 = computation temporaries
-
-Stack storage:
-  idx_vec_A, idx_vec_B, max_idx_A, max_idx_B, r_old_B
-```
-
-### Block Addressing (V3 Layout)
-```asm
-; Block A: elements [i, i+1, i+2, i+3]
-mov     rax, r14
-shr     rax, 2          ; block_index = i / 4
-shl     rax, 8          ; byte_offset = block_index * 256
-
-vmovapd ymm0, [r13 + rax]        ; mu at offset 0
-vmovapd ymm1, [r13 + rax + 32]   ; C1 at offset 32
-vmovapd ymm2, [r13 + rax + 64]   ; C2 at offset 64
-vmovapd ymm3, [r13 + rax + 96]   ; inv_ssn at offset 96
-
-; Block B: elements [i+4, i+5, i+6, i+7]
-mov     rax, r14
-add     rax, 4
-shr     rax, 2
-shl     rax, 8          ; Next block at +256 bytes
-```
 
 ---
 
@@ -533,7 +429,7 @@ bocpd_pool_free(&pool);
 
 ## Design Philosophy: Why Not Faster?
 
-This implementation achieves **5.14M obs/sec peak**. Faster is possible — but not without sacrificing correctness.
+Faster is possible — but not without sacrificing correctness.
 
 ### What We Refused To Do
 
@@ -549,7 +445,7 @@ This implementation achieves **5.14M obs/sec peak**. Faster is possible — but 
 
 Anyone claiming 10M+ obs/sec for "BOCPD" is likely doing top-1 path tracking or using garbage polynomials. That's not Bayesian inference.
 
-**5.14M obs/sec is the performance ceiling given numerical constraints.** For trading systems where wrong signals cost real money, that ceiling is the right place to be.
+For trading systems where wrong signals cost real money, correct inference is worth the cost of tracking every run length.
 
 ---
 
@@ -572,7 +468,11 @@ Anyone claiming 10M+ obs/sec for "BOCPD" is likely doing top-1 path tracking or 
 | V1 (Naive) | 52K obs/sec | Reference implementation |
 | V2 | 525K obs/sec | Ping-pong buffers, AVX2 kernel |
 | V3 | 1.5M obs/sec | Native interleaved layout |
-| **V3.2** | **5.14M obs/sec** | Optimized ASM kernel, pool allocator |
+| V3.2 | 5.14M obs/sec | Optimized ASM kernel, pool allocator |
+| **V3.3** | **194K-864K obs/sec** | Removed ASM (no faster than intrinsics), fixed diverging log1p |
+
+Figures before V3.3 are not comparable. A diverging log1p kept collapsing the detector
+to about 60 run lengths, so it did far less work than a correct detector does.
 
 ---
 

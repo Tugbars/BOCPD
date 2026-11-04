@@ -661,13 +661,6 @@ static void print_summary(void)
     printf("      - 256-byte superblocks with prediction + update params\n");
     printf("      - AVX2 permute+blend for shifted stores\n");
     printf("\n");
-    printf("  [V3.1] ASM Kernel Optimizations\n");
-    printf("      - Correct block addressing: (i/4) * 256\n");
-    printf("      - Clean register allocation (ymm0-15 only)\n");
-    printf("      - bsr instead of bt chain for truncation\n");
-    printf("      - vunpckhpd+vaddsd instead of slow vhaddpd\n");
-    printf("      - Dedicated registers for constants (ymm6, ymm7)\n");
-    printf("\n");
     printf("  [General] Ping-Pong Double Buffering\n");
     printf("      - Zero memmove operations\n");
     printf("      - Implicit +1 shift via buffer swap\n");

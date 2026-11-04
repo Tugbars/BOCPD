@@ -1,7 +1,7 @@
 /**
  * @file bocpd_asm.h
  * @brief Ultra-Optimized Bayesian Online Changepoint Detection - Public API
- * @version 3.2 - Native Interleaved Layout with Platform-Specific ASM Kernels
+ * @version 3.3 - Native Interleaved Layout with AVX2 Intrinsics
  *
  * =============================================================================
  * OVERVIEW
@@ -12,11 +12,10 @@
  * abrupt changes in the statistical properties of streaming time series data.
  *
  * KEY FEATURES:
- * - AVX2 SIMD acceleration (processes 4-8 run lengths per cycle)
- * - Hand-tuned assembly kernels for Intel and AMD processors
+ * - AVX2 SIMD acceleration (processes 4 run lengths per iteration)
  * - Native interleaved memory layout (eliminates per-step data transformation)
  * - Pool allocator for multi-detector scenarios (10,000+ detectors)
- * - ~3M observations/second on modern Intel CPUs
+ * - About 5.5 ns per active run length per observation on a modern Intel CPU
  *
  * =============================================================================
  * QUICK START
@@ -152,16 +151,16 @@
  * PERFORMANCE NOTES
  * =============================================================================
  *
- * THROUGHPUT (Intel i9-13900K):
- * - Single detector: ~3M observations/second
- * - Pool of 1000 detectors: ~2.5M total observations/second
+ * THROUGHPUT (Intel i9-14900KF, one core):
+ * - 64 active run lengths: ~1.7M observations/second
+ * - 1000 active run lengths: ~190K observations/second
  *
  * MEMORY:
  * - Per detector: ~2KB base + ~8 bytes per max_run_length
  * - Pool overhead: Minimal (single allocation, shared metadata)
  *
  * LATENCY:
- * - bocpd_ultra_step: ~300ns typical
+ * - bocpd_ultra_step: ~0.6us at 64 active run lengths, ~5us at 1000
  * - Scales with active_len (truncated for negligible probabilities)
  *
  * SIMD REQUIREMENTS:
@@ -281,7 +280,7 @@ extern "C" {
 /** @name Field Byte Offsets Within Superblock
  *
  * Use these with IBLK_GET_* and IBLK_SET_* macros for scalar access,
- * or directly in assembly for SIMD loads.
+ * or directly for SIMD loads.
  */
 /** @{ */
 #define BOCPD_IBLK_MU        0      /**< Posterior mean μ */
@@ -468,9 +467,9 @@ typedef struct bocpd_asm {
      * over-aligned type lets the compiler emit aligned 32-byte moves against
      * this struct. Those fault for a detector held in a local on MinGW GCC,
      * which cannot realign a frame past 16 bytes, and for one obtained from
-     * plain malloc() on any platform. The struct is never accessed by SIMD or
-     * by the assembly kernels, so natural alignment is all it needs. Size is
-     * checked at compile time in bocpd_ultra_opt_asm.c.
+     * plain malloc() on any platform. The struct is never accessed by SIMD
+     * code, so natural alignment is all it needs. Size is checked at compile
+     * time in bocpd_ultra_opt_asm.c.
      *------------------------------------------------------------------------*/
 
     uint8_t reserved_pad[24];
@@ -674,91 +673,6 @@ void bocpd_pool_reset(bocpd_pool_t *pool);
  * @note Thread-safe: Different indices can be accessed from different threads.
  */
 bocpd_asm_t *bocpd_pool_get(bocpd_pool_t *pool, size_t index);
-
-/*=============================================================================
- * ASSEMBLY KERNEL INTERFACE
- *=============================================================================
- *
- * This structure passes arguments to the hand-optimized assembly kernel.
- * It's used internally by bocpd_ultra_step() — you shouldn't need to
- * call the kernel directly.
- *
- * The kernel performs the "prediction step": computing Student-t
- * probabilities and updating the run-length distribution.
- *
- *============================================================================*/
-
-/**
- * @brief Arguments for the AVX2 assembly kernel.
- *
- * @internal This is an implementation detail. Users should call
- *           bocpd_ultra_step() instead of invoking the kernel directly.
- */
-typedef struct bocpd_kernel_args {
-    const double *lin_interleaved;  /**< Interleaved parameters (BOCPD_CUR_BUF) */
-    const double *r_old;            /**< Current probability distribution */
-    double x;                       /**< New observation */
-    double h;                       /**< Hazard rate */
-    double one_minus_h;             /**< 1 - hazard rate */
-    double trunc_thresh;            /**< Truncation threshold */
-    size_t n_padded;                /**< Number of elements (padded to 8) */
-    double *r_new;                  /**< Output probability distribution */
-    double *r0_out;                 /**< Output: changepoint probability sum */
-    double *max_growth_out;         /**< Output: max growth value (for MAP) */
-    size_t *max_idx_out;            /**< Output: index of max growth */
-    size_t *last_valid_out;         /**< Output: last index above threshold */
-} bocpd_kernel_args_t;
-
-/*=============================================================================
- * KERNEL SELECTION
- *=============================================================================
- *
- * This library provides multiple assembly kernels optimized for different
- * CPU architectures:
- *
- *   BOCPD_USE_INTEL_KERNEL=1 (default)
- *     Intel-optimized: Best for i9, Alder Lake, Raptor Lake
- *     Uses aggressive register allocation, Estrin polynomial evaluation
- *
- *   BOCPD_USE_INTEL_KERNEL=0
- *     Generic: Better for AMD Zen, older Intel (pre-Skylake)
- *     More conservative register usage
- *
- * Set via compiler flag:
- *   -DBOCPD_USE_INTEL_KERNEL=0   (for AMD or older Intel)
- *   -DBOCPD_USE_INTEL_KERNEL=1   (for modern Intel, default)
- *
- * PLATFORM-SPECIFIC ENTRY POINTS:
- *   Windows:  bocpd_fused_loop_avx2_win   (RCX = args, saves XMM6-15)
- *   Linux:    bocpd_fused_loop_avx2_sysv  (RDI = args, no XMM saves)
- *
- * The bocpd_fused_loop_avx2() macro automatically selects the right one.
- *
- *============================================================================*/
-
-#ifndef BOCPD_USE_INTEL_KERNEL
-#define BOCPD_USE_INTEL_KERNEL 1
-#endif
-
-#ifdef _WIN32
-    /* Windows x64 ABI: first arg in RCX, XMM6-15 are callee-saved */
-    #if BOCPD_USE_INTEL_KERNEL
-        extern void bocpd_fused_loop_avx2_win(bocpd_kernel_args_t *args);
-        #define bocpd_fused_loop_avx2(args) bocpd_fused_loop_avx2_win(args)
-    #else
-        extern void bocpd_fused_loop_avx2_generic(bocpd_kernel_args_t *args);
-        #define bocpd_fused_loop_avx2(args) bocpd_fused_loop_avx2_generic(args)
-    #endif
-#else
-    /* System V ABI (Linux/macOS): first arg in RDI, no callee-saved XMM */
-    #if BOCPD_USE_INTEL_KERNEL
-        extern void bocpd_fused_loop_avx2_sysv(bocpd_kernel_args_t *args);
-        #define bocpd_fused_loop_avx2(args) bocpd_fused_loop_avx2_sysv(args)
-    #else
-        extern void bocpd_fused_loop_avx2_generic(bocpd_kernel_args_t *args);
-        #define bocpd_fused_loop_avx2(args) bocpd_fused_loop_avx2_generic(args)
-    #endif
-#endif
 
 #ifdef __cplusplus
 }

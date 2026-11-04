@@ -212,11 +212,7 @@ int main(void)
     printf("==============================================\n");
     printf("BOCPD Performance Benchmark\n");
     printf("==============================================\n");
-#if BOCPD_USE_ASM
-    printf("Implementation: ASM kernel\n");
-#else
-    printf("Implementation: C (compiler-generated)\n");
-#endif
+    printf("Implementation: AVX2 intrinsics\n");
     printf("==============================================\n\n");
     
     /* Primary benchmarks */

@@ -1,6 +1,6 @@
 /**
  * @file test_bocpd_fast.c
- * @brief Test and benchmark optimized BOCPD (ASM version)
+ * @brief Test and benchmark optimized BOCPD (AVX2 version)
  *
  * Build via CMake from root:
  *   cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -74,7 +74,7 @@ static double randn(double mu, double sigma)
 
 static int test_mean_shift(void)
 {
-    printf("=== Test: Mean Shift Detection (ASM Kernel) ===\n");
+    printf("=== Test: Mean Shift Detection (AVX2) ===\n");
 
     bocpd_asm_t cpd;
     bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
@@ -135,6 +135,113 @@ static int test_mean_shift(void)
 
     bocpd_ultra_free(&cpd);
     return change_detected ? 0 : -1;
+}
+
+/*
+ * 15 observations after a shift, the MAP run length should be about 15. A
+ * density that blows up on outliers fails this: the detector still flags the
+ * shift, but it keeps collapsing to short runs and never reports the real age.
+ */
+static int test_run_length_after_shift(void)
+{
+    printf("=== Test: Run Length After Shift ===\n");
+
+    const int n_seeds = 50;
+    const int n_before = 500;
+    const int n_after = 15;
+    bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+    int correct = 0;
+
+    for (int seed = 0; seed < n_seeds; seed++)
+    {
+        bocpd_asm_t cpd;
+
+        if (bocpd_ultra_init(&cpd, 250.0, prior, 1024) != 0)
+        {
+            printf("FAIL: Could not initialize BOCPD\n\n");
+            return -1;
+        }
+
+        srand(1000 + seed);
+        randn_reset();
+
+        for (int t = 0; t <= n_before + n_after; t++)
+            bocpd_ultra_step(&cpd, randn(t < n_before ? 0.0 : 5.0, 1.0));
+
+        long error = (long)bocpd_ultra_get_map(&cpd) - n_after;
+        if (error >= -3 && error <= 3)
+            correct++;
+
+        bocpd_ultra_free(&cpd);
+    }
+
+    printf("MAP within 3 of the true age in %d/%d runs\n", correct, n_seeds);
+
+    if (correct < n_seeds * 9 / 10)
+    {
+        printf("FAIL: run length does not track the changepoint\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+/*
+ * With no changepoints, false alarms should be rare and long runs should
+ * survive. Both limits are far from where a correct detector lands: exact BOCPD
+ * gives about 2 alarms here and keeps nearly all 1024 run lengths.
+ */
+static int test_stationary_data(void)
+{
+    printf("=== Test: Stationary Data ===\n");
+
+    const int n_obs = 20000;
+    const int n_warmup = 500;
+    const int max_alarms = 20;
+    const double min_active = 500.0;
+    bocpd_asm_t cpd;
+    bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+
+    if (bocpd_ultra_init(&cpd, 250.0, prior, 1024) != 0)
+    {
+        printf("FAIL: Could not initialize BOCPD\n\n");
+        return -1;
+    }
+
+    srand(2024);
+    randn_reset();
+
+    int alarms = 0;
+    int was_high = 0;
+    double active_sum = 0.0;
+
+    for (int t = 0; t < n_obs; t++)
+    {
+        bocpd_ultra_step(&cpd, randn(0.0, 1.0));
+
+        if (t < n_warmup)
+            continue;
+
+        int is_high = bocpd_ultra_get_change_prob(&cpd) > 0.5;
+        alarms += is_high && !was_high;
+        was_high = is_high;
+        active_sum += (double)cpd.active_len;
+    }
+
+    double mean_active = active_sum / (n_obs - n_warmup);
+    bocpd_ultra_free(&cpd);
+
+    printf("False alarms: %d, mean active run lengths: %.1f\n", alarms, mean_active);
+
+    if (alarms > max_alarms || mean_active < min_active)
+    {
+        printf("FAIL: detector keeps resetting on stationary data\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
 }
 
 /* Bit n is set once a detector has run with its locals at 16*n mod 32. */
@@ -205,7 +312,7 @@ static int test_stack_alignment(void)
 
 static void benchmark_throughput(void)
 {
-    printf("\n=== Benchmark: ASM Kernel Throughput ===\n");
+    printf("\n=== Benchmark: AVX2 Throughput ===\n");
     fflush(stdout);
 
     bocpd_asm_t cpd;
@@ -505,7 +612,8 @@ static void benchmark_large_scale(void)
     for (int i = 0; i < n_instruments; i += 10)
     {
         bocpd_asm_t *det = bocpd_pool_get(&pool, i);
-        if (det->map_runlength < 200)
+        /* The shift is 250 observations before the end, so MAP should be near 250 */
+        if (det->map_runlength < 300)
             changes_detected++;
     }
     printf("  Changepoints detected: %d / %d instruments with shifts\n", 
@@ -525,22 +633,18 @@ static void benchmark_large_scale(void)
 
 int main(void)
 {
-    printf("BOCPD Ultra - ASM Kernel Test\n");
+    printf("BOCPD Ultra - AVX2 Test\n");
     printf("=============================\n\n");
-
-#if BOCPD_KERNEL_VARIANT == 1
-    printf("Kernel: Intel-tuned (Alder/Raptor Lake)\n\n");
-#else
-    printf("Kernel: Generic (all AVX2 CPUs)\n\n");
-#endif
 
     int failures = 0;
 
     /* Stack alignment, first so a fault here is not blamed on anything else */
     failures += (test_stack_alignment() != 0);
 
-    /* Correctness test */
+    /* Correctness tests */
     failures += (test_mean_shift() != 0);
+    failures += (test_run_length_after_shift() != 0);
+    failures += (test_stationary_data() != 0);
 
     /* Single detector throughput */
     benchmark_throughput();

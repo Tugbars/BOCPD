@@ -159,6 +159,10 @@
  * VERSION HISTORY
  * =============================================================================
  *
+ * V3.3: Removed the assembly kernels, which ran no faster than these intrinsics.
+ *       Replaced the Taylor log1p, which diverged past t = 1 and made outliers
+ *       look likely, with a full-range log.
+ *
  * V3.2: Optimized lgamma dispatch. In BOCPD, α values across SIMD lanes are
  *       nearly identical. Check movemask first; if all lanes agree, compute
  *       only one approximation (Lanczos OR Stirling, not both).
@@ -187,10 +191,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
-
-#ifndef BOCPD_USE_ASM_KERNEL
-#define BOCPD_USE_ASM_KERNEL 1
-#endif
 
 /* Pool detectors rely on this to stay on separate cache lines; see the padding
  * note in bocpd_asm_t. If this fires after adding a field, resize reserved_pad. */
@@ -1264,96 +1264,6 @@ static void update_posteriors_interleaved(bocpd_asm_t *b, double x, size_t n_old
  * Student-t: p(x) ∝ exp(C1 - C2·log1p((x-μ)²·inv_ssn))
  *=============================================================================*/
 
-#if BOCPD_USE_ASM_KERNEL
-
-static void prediction_step(bocpd_asm_t *b, double x)
-{
-    const size_t n = b->active_len;
-    if (n == 0) return;
-
-    const double thresh = b->trunc_thresh;
-    double *params = BOCPD_CUR_BUF(b);
-    double *r = b->r;
-    double *r_new = b->r_scratch;
-
-    const size_t n_padded = (n + 7) & ~7ULL;
-
-    for (size_t i = n; i < n_padded + 8; i++)
-        r[i] = 0.0;
-    memset(r_new, 0, (n_padded + 16) * sizeof(double));
-
-    double r0_out = 0.0;
-    double max_growth_out = 0.0;
-    size_t max_idx_out = 0;
-    size_t last_valid_out = 0;
-
-    bocpd_kernel_args_t args = {
-        .lin_interleaved = params,
-        .r_old = r,
-        .x = x,
-        .h = b->hazard,
-        .one_minus_h = b->one_minus_h,
-        .trunc_thresh = thresh,
-        .n_padded = n_padded,
-        .r_new = r_new,
-        .r0_out = &r0_out,
-        .max_growth_out = &max_growth_out,
-        .max_idx_out = &max_idx_out,
-        .last_valid_out = &last_valid_out
-    };
-
-    bocpd_fused_loop_avx2(&args);
-
-    r_new[0] = r0_out;
-    if (r0_out > thresh && last_valid_out == 0)
-        last_valid_out = 1;
-
-    size_t new_len = (last_valid_out > 0) ? last_valid_out + 1 : n + 1;
-    if (new_len > b->capacity)
-        new_len = b->capacity;
-
-    size_t new_len_padded = (new_len + 7) & ~7ULL;
-
-    /* Normalize */
-    __m256d sum_acc = _mm256_setzero_pd();
-    for (size_t i = 0; i < new_len_padded; i += 4)
-        sum_acc = _mm256_add_pd(sum_acc, _mm256_loadu_pd(&r_new[i]));
-
-    __m128d lo = _mm256_castpd256_pd128(sum_acc);
-    __m128d hi = _mm256_extractf128_pd(sum_acc, 1);
-    lo = _mm_add_pd(lo, hi);
-    lo = _mm_add_pd(lo, _mm_shuffle_pd(lo, lo, 1));
-    double r_sum = _mm_cvtsd_f64(lo);
-
-    if (r_sum > 1e-300)
-    {
-        __m256d inv_sum = _mm256_set1_pd(1.0 / r_sum);
-        for (size_t i = 0; i < new_len_padded; i += 4)
-        {
-            __m256d rv = _mm256_loadu_pd(&r_new[i]);
-            _mm256_storeu_pd(&r[i], _mm256_mul_pd(rv, inv_sum));
-        }
-    }
-
-    b->active_len = new_len;
-
-    double r0_normalized = (r_sum > 1e-300) ? r0_out / r_sum : 0.0;
-    double max_normalized = (r_sum > 1e-300) ? max_growth_out / r_sum : 0.0;
-    b->map_runlength = (r0_normalized >= max_normalized) ? 0 : max_idx_out;
-}
-
-#else /* Pure C fallback (when assembly kernel is not used) */
-
-/**
- * C INTRINSICS PREDICTION STEP
- *
- * This is the pure-C version using AVX2 intrinsics. It's used when:
- * - BOCPD_USE_ASM_KERNEL is 0
- * - Debugging/verification against the assembly kernel
- *
- * The assembly kernel does the same computation but with hand-tuned
- * instruction scheduling and register allocation.
- */
 static void prediction_step(bocpd_asm_t *b, double x)
 {
     const size_t n = b->active_len;
@@ -1386,23 +1296,6 @@ static void prediction_step(bocpd_asm_t *b, double x)
     const __m256d thresh_vec = _mm256_set1_pd(thresh);
     const __m256d min_pp = _mm256_set1_pd(1e-300);  /* Clamp to avoid 0 probability */
     const __m256d const_one = _mm256_set1_pd(1.0);
-
-    /*
-     * LOG1P POLYNOMIAL:
-     * log1p(t) = ln(1+t) ≈ t - t²/2 + t³/3 - t⁴/4 + t⁵/5 - t⁶/6
-     *
-     * WHY NOT USE fast_log(1+t):
-     * For small t (which is common when x is near μ), log(1+t) loses
-     * precision because 1+t ≈ 1. log1p is designed for this case.
-     *
-     * In BOCPD, t = (x-μ)²/scale. When x ≈ μ (common case), t is small
-     * and this polynomial is very accurate.
-     */
-    const __m256d log1p_c2 = _mm256_set1_pd(-0.5);
-    const __m256d log1p_c3 = _mm256_set1_pd(0.3333333333333333);
-    const __m256d log1p_c4 = _mm256_set1_pd(-0.25);
-    const __m256d log1p_c5 = _mm256_set1_pd(0.2);
-    const __m256d log1p_c6 = _mm256_set1_pd(-0.1666666666666667);
 
     /*
      * EXP VIA 2^(x/ln2) DECOMPOSITION:
@@ -1479,24 +1372,20 @@ static void prediction_step(bocpd_asm_t *b, double x)
          *
          * So: ln(p) = C1 - C2 × log1p((x-μ)² × inv_ssn)
          *
-         * This formulation:
-         * - Avoids computing lgamma for every x (precomputed in update step)
-         * - Uses log1p for numerical stability when x ≈ μ
+         * This avoids computing lgamma for every x (precomputed in update step).
          */
         __m256d z = _mm256_sub_pd(x_vec, mu);    /* z = x - μ */
         __m256d z2 = _mm256_mul_pd(z, z);        /* z² = (x-μ)² */
         __m256d t = _mm256_mul_pd(z2, inv_ssn);  /* t = (x-μ)² / (ν·σ²) */
 
         /*
-         * log1p(t) via Horner polynomial: t×(1 - t/2 + t²/3 - t³/4 + t⁴/5 - t⁵/6)
-         * Evaluated as: t × (((((-1/6)t + 1/5)t - 1/4)t + 1/3)t - 1/2)t + 1)
+         * log(1+t) through the full-range log. t has no upper bound, because an
+         * outlier can make it arbitrarily large, so a Taylor series in t cannot
+         * be used: it diverges past t = 1 and turns outliers into near-certain
+         * events. Rounding in 1+t loses very small t, which is harmless because
+         * ln(p) only needs absolute accuracy here.
          */
-        __m256d poly = _mm256_fmadd_pd(t, log1p_c6, log1p_c5);
-        poly = _mm256_fmadd_pd(t, poly, log1p_c4);
-        poly = _mm256_fmadd_pd(t, poly, log1p_c3);
-        poly = _mm256_fmadd_pd(t, poly, log1p_c2);
-        poly = _mm256_fmadd_pd(t, poly, const_one);
-        __m256d log1p_t = _mm256_mul_pd(t, poly);
+        __m256d log1p_t = fast_log_avx2(_mm256_add_pd(const_one, t));
 
         /* ln(p) = C1 - C2×log1p(t), using fnmadd: C1 - C2×log1p_t */
         __m256d ln_pp = _mm256_fnmadd_pd(C2, log1p_t, C1);
@@ -1523,7 +1412,8 @@ static void prediction_step(bocpd_asm_t *b, double x)
          * The tradeoff: Estrin uses more instructions but has lower latency.
          * For BOCPD where this is in the hot loop, latency matters more.
          */
-        __m256d x_clamp = _mm256_max_pd(_mm256_min_pd(ln_pp, exp_max_x), exp_min_x);
+        /* max first, so a NaN takes the lower bound and gets ~0 probability */
+        __m256d x_clamp = _mm256_min_pd(_mm256_max_pd(ln_pp, exp_min_x), exp_max_x);
         __m256d t_exp = _mm256_mul_pd(x_clamp, exp_inv_ln2);  /* x / ln(2) */
         __m256d k = _mm256_round_pd(t_exp, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
         __m256d f = _mm256_sub_pd(t_exp, k);  /* Fractional part ∈ [-0.5, 0.5] */
@@ -1677,7 +1567,6 @@ static void prediction_step(bocpd_asm_t *b, double x)
     b->active_len = new_len;
     b->map_runlength = map_idx;
 }
-#endif
 
 /*=============================================================================
  * PUBLIC API

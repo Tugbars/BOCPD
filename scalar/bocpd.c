@@ -12,7 +12,7 @@
  * - Fast scalar log approximation
  * - Fast scalar exp approximation
  *
- * Performance: ~50-80K obs/sec (vs ~500K for AVX2 ASM)
+ * Performance: ~50-80K obs/sec (vs ~500K for AVX2)
  * Use case: ARM, older x86, correctness reference with speed
  */
 
@@ -66,20 +66,16 @@ static inline double fast_log(double x)
 }
 
 /**
- * @brief Fast scalar log1p approximation for small positive t
+ * @brief Fast scalar log(1+t) for any t >= 0
  *
- * log(1+t) via 6-term Taylor series. Accurate for t ∈ [0, 3].
- * ~10 cycles vs ~80 for libm log1p().
+ * Goes through fast_log() because t has no upper bound: an outlier can make it
+ * arbitrarily large, and a Taylor series in t diverges past t = 1. Rounding in
+ * 1+t loses very small t, which is harmless because ln(p) only needs absolute
+ * accuracy here.
  */
 static inline double fast_log1p(double t)
 {
-    /* log(1+t) = t * (1 - t/2 + t²/3 - t³/4 + t⁴/5 - t⁵/6) */
-    double poly = 1.0 + t * (-0.5 + 
-                       t * (0.3333333333333333 + 
-                       t * (-0.25 + 
-                       t * (0.2 + 
-                       t * -0.1666666666666667))));
-    return t * poly;
+    return fast_log(1.0 + t);
 }
 
 /**
