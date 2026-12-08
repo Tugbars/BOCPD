@@ -8,6 +8,9 @@
  *   ./build/test_bocpd_fast
  */
 
+/* clock_gettime() is POSIX, not ISO C, and the build asks for strict C11 */
+#define _POSIX_C_SOURCE 199309L
+
 #include "bocpd_asm.h"
 
 /* The header must not define names that belong to the program including it.

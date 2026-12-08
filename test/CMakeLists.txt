@@ -20,7 +20,9 @@ set(TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 #===============================================================================
 
 if(MSVC)
-    set(BOCPD_COMPILE_FLAGS /arch:AVX2 /W4 /O1)
+    # The Debug configuration turns on run-time checks (/RTC1), which cannot be
+    # combined with optimization, so it is left unoptimized
+    set(BOCPD_COMPILE_FLAGS /arch:AVX2 /W4 $<$<NOT:$<CONFIG:Debug>>:/O1>)
     set(BOCPD_LINK_FLAGS)
 else()
     set(BOCPD_COMPILE_FLAGS -march=native -mavx2 -mfma -O3 -Wall -Wextra -mstackrealign)

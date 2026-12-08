@@ -208,7 +208,7 @@ To build and run the tests:
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
-ctest --test-dir build/test -C Release
+ctest --test-dir build -C Release
 ```
 
 ### Upgrading from V3
