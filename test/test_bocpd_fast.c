@@ -614,18 +614,36 @@ static int test_pool_and_reset_match_fresh(void)
 /*
  * A non-finite observation has to leave the detector working: every output stays
  * a valid probability, and the observations after it are tracked as a new run.
+ * A NaN or infinity must also restart the detector on the spot.
+ *
+ * The NAN macro has its sign bit clear, but the NaN x86 arithmetic produces, for
+ * 0.0 / 0.0 say, has it set, and the two do not behave alike in bit tricks. Two
+ * bad values in a row matter as well: the second meets state the first left.
  */
 static int test_non_finite_input(void)
 {
     printf("=== Test: Non-Finite Input ===\n");
 
-    enum { MAX_RUN = 1024, N_AFTER = 30 };
+    enum { MAX_RUN = 1024, N_BEFORE = 300, N_AFTER = 30 };
     static double posterior[MAX_RUN];
-    const double bad_values[] = {NAN, INFINITY, -INFINITY, 1e300, -1e300};
-    const size_t n_bad = sizeof(bad_values) / sizeof(bad_values[0]);
+    const double negative_nan = copysign(NAN, -1.0);
+    const struct { int count; double values[2]; } cases[] = {
+        {1, {NAN, 0.0}},
+        {1, {negative_nan, 0.0}},
+        {1, {INFINITY, 0.0}},
+        {1, {-INFINITY, 0.0}},
+        {1, {1e300, 0.0}},
+        {1, {-1e300, 0.0}},
+        {2, {INFINITY, INFINITY}},
+        {2, {INFINITY, -INFINITY}},
+        {2, {-INFINITY, -INFINITY}},
+        {2, {negative_nan, INFINITY}},
+        {2, {1e300, -1e300}},
+    };
+    const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
     bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
 
-    for (size_t v = 0; v < n_bad; v++)
+    for (size_t c = 0; c < n_cases; c++)
     {
         bocpd_asm_t cpd;
 
@@ -638,10 +656,14 @@ static int test_non_finite_input(void)
         srand(555);
         randn_reset();
 
+        const int n_bad = cases[c].count;
         int ok = 1;
-        for (int t = 0; ok && t < 300 + 1 + N_AFTER; t++)
+        for (int t = 0; ok && t < N_BEFORE + n_bad + N_AFTER; t++)
         {
-            bocpd_ultra_step(&cpd, t == 300 ? bad_values[v] : randn(0.0, 1.0));
+            int is_bad = t >= N_BEFORE && t < N_BEFORE + n_bad;
+            double x = is_bad ? cases[c].values[t - N_BEFORE] : randn(0.0, 1.0);
+
+            bocpd_ultra_step(&cpd, x);
 
             size_t n = bocpd_ultra_get_posterior(&cpd, posterior, MAX_RUN);
             double sum = 0.0;
@@ -649,7 +671,11 @@ static int test_non_finite_input(void)
                 sum += posterior[i];
 
             ok = cpd.p_changepoint >= 0.0 && cpd.p_changepoint <= 1.0 + 1e-12 &&
-                 fabs(sum - 1.0) < 1e-9;
+                 fabs(sum - 1.0) < 1e-9 && cpd.t == (size_t)t + 1;
+
+            if (!isfinite(x))
+                ok = ok && cpd.active_len == 1 && cpd.map_runlength == 0 &&
+                     cpd.p_changepoint == 1.0;
         }
 
         size_t map = bocpd_ultra_get_map(&cpd);
@@ -657,8 +683,9 @@ static int test_non_finite_input(void)
 
         if (!ok || map < N_AFTER - 3 || map > N_AFTER + 3)
         {
-            printf("FAIL: value %g left outputs valid=%d, MAP %zu, expected about %d\n\n",
-                   bad_values[v], ok, map, N_AFTER);
+            printf("FAIL: %d bad value(s) starting with %g left outputs valid=%d, "
+                   "MAP %zu, expected about %d\n\n",
+                   n_bad, cases[c].values[0], ok, map, N_AFTER);
             return -1;
         }
     }

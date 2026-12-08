@@ -15,7 +15,7 @@
  * - AVX2 SIMD acceleration (processes 4 run lengths per iteration)
  * - Single pass per observation: one log and one exp per run length, no lgamma
  * - Pool allocator for multi-detector scenarios (10,000+ detectors)
- * - About 1.5 ns per active run length per observation on a modern Intel CPU
+ * - A little over 1 ns per active run length per observation on a modern Intel CPU
  *
  * =============================================================================
  * QUICK START
@@ -153,25 +153,24 @@
  *   started a run (run length 1) or was followed by a changepoint (run length 0).
  *
  * NON-FINITE OBSERVATIONS:
- *   A NaN or infinity discards all history. Every existing run absorbs it and
- *   gets almost no probability from then on, so the detector carries on as
- *   though a changepoint had just happened. Filter them first if a missing value
- *   should not count as one.
+ *   A NaN or infinity discards all history. The detector restarts from the prior
+ *   and reports run length 0 with p_changepoint = 1, as though a changepoint had
+ *   just happened. Filter them first if a missing value should not count as one.
  *
  * =============================================================================
  * PERFORMANCE NOTES
  * =============================================================================
  *
  * THROUGHPUT (Intel i9-14900KF, one P-core):
- * - 64 active run lengths: ~8M observations/second
- * - 1000 active run lengths: ~650K observations/second
+ * - 64 active run lengths: ~10M observations/second
+ * - 1000 active run lengths: ~900K observations/second
  *
  * MEMORY:
  * - Per detector: 64 bytes per capacity slot for state
  * - Tables: 32 bytes per capacity slot, one copy shared by a whole pool
  *
  * LATENCY:
- * - bocpd_ultra_step: ~0.12us at 64 active run lengths, ~1.5us at 1000
+ * - bocpd_ultra_step: ~0.1us at 64 active run lengths, ~1.1us at 1000
  * - Scales with active_len (truncated for negligible probabilities)
  *
  * SIMD REQUIREMENTS:

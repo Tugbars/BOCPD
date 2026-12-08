@@ -1,0 +1,21 @@
+# cpu: Intel(R) Core(TM) i9-14900KF
+# core: one P-core
+# compiler: GCC 15.2
+# samples_per_point: 21
+implementation,max_run_length,active_run_lengths,ns_median,ns_fastest
+library,32,32.0,52.72,52.41
+textbook,32,32.0,1348.48,1335.30
+library,64,64.0,88.05,87.58
+textbook,64,64.0,2396.26,2382.98
+library,128,128.0,154.62,152.65
+textbook,128,128.0,4524.51,4447.62
+library,256,256.0,292.28,287.42
+textbook,256,256.0,8752.38,8669.69
+library,512,512.0,555.10,546.51
+textbook,512,512.0,17285.87,17037.58
+library,1024,1024.0,1077.05,1065.09
+textbook,1024,1024.0,34114.96,33722.13
+library,2048,2048.0,2121.14,2054.25
+textbook,2048,2048.0,67599.18,67069.88
+library,4096,4096.0,4235.82,4205.83
+textbook,4096,4096.0,122350.00,120979.51

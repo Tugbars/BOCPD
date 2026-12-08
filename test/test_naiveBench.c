@@ -2,8 +2,9 @@
  * @file bocpd_comparison_test.c
  * @brief Head-to-head comparison of Naive vs Optimized BOCPD implementations
  * 
- * This test verifies correctness (both implementations detect same changepoints)
- * and measures performance speedup from optimizations.
+ * This test verifies correctness (both implementations compute the same
+ * run-length distribution) and measures performance speedup from optimizations.
+ * It exits non-zero if the correctness check fails.
  */
 
 #include <stdio.h>
@@ -69,7 +70,16 @@ static double rand_normal(void)
 
 /*=============================================================================
  * Naive BOCPD Implementation (embedded for self-contained test)
+ *
+ * Textbook Adams & MacKay: one Student-t density through libm per run length,
+ * then the posterior update as a separate step. Run length k means k
+ * observations in the current run, as in the library. The capacity and
+ * truncation rules are the library's as well, because they decide which
+ * distribution is being computed. Nothing else is shared, so the two can be
+ * checked against each other.
  *=============================================================================*/
+
+#define NAIVE_TRUNC_THRESH 1e-6 /* the library's default trunc_thresh */
 
 typedef struct {
     double mu0, kappa0, alpha0, beta0;
@@ -80,13 +90,11 @@ typedef struct {
     
     double *r;
     double *r_new;
+    double *log_pp;
     double *post_mu;
     double *post_kappa;
     double *post_alpha;
     double *post_beta;
-    double *ss_n;
-    double *ss_sum;
-    double *ss_sum2;
     
     size_t map_runlength;
     double p_changepoint;
@@ -106,6 +114,21 @@ static double student_t_logpdf(double x, double mu, double nu, double sigma_sq)
     return log_pdf;
 }
 
+/* Back to the state before any observation: one hypothesis, the prior */
+static void bocpd_naive_reset(bocpd_naive_t *b)
+{
+    b->r[0] = 1.0;
+    b->post_mu[0] = b->mu0;
+    b->post_kappa[0] = b->kappa0;
+    b->post_alpha[0] = b->alpha0;
+    b->post_beta[0] = b->beta0;
+
+    b->active_len = 1;
+    b->t = 0;
+    b->map_runlength = 0;
+    b->p_changepoint = 0.0;
+}
+
 static int bocpd_naive_init(bocpd_naive_t *b, double hazard_lambda,
                             double mu0, double kappa0, double alpha0, double beta0,
                             size_t max_len)
@@ -118,25 +141,23 @@ static int bocpd_naive_init(bocpd_naive_t *b, double hazard_lambda,
     b->beta0 = beta0;
     b->hazard = 1.0 / hazard_lambda;
     b->max_len = max_len;
-    b->active_len = 0;
-    b->t = 0;
     
+    /* r_new holds one run length more than max_len until the oldest is dropped */
     b->r = calloc(max_len, sizeof(double));
-    b->r_new = calloc(max_len, sizeof(double));
+    b->r_new = calloc(max_len + 1, sizeof(double));
+    b->log_pp = calloc(max_len, sizeof(double));
     b->post_mu = calloc(max_len, sizeof(double));
     b->post_kappa = calloc(max_len, sizeof(double));
     b->post_alpha = calloc(max_len, sizeof(double));
     b->post_beta = calloc(max_len, sizeof(double));
-    b->ss_n = calloc(max_len, sizeof(double));
-    b->ss_sum = calloc(max_len, sizeof(double));
-    b->ss_sum2 = calloc(max_len, sizeof(double));
     
-    if (!b->r || !b->r_new || !b->post_mu || !b->post_kappa ||
-        !b->post_alpha || !b->post_beta || !b->ss_n || !b->ss_sum || !b->ss_sum2)
+    if (!b->r || !b->r_new || !b->log_pp || !b->post_mu || !b->post_kappa ||
+        !b->post_alpha || !b->post_beta)
     {
         return -1;
     }
     
+    bocpd_naive_reset(b);
     return 0;
 }
 
@@ -144,22 +165,12 @@ static void bocpd_naive_free(bocpd_naive_t *b)
 {
     free(b->r);
     free(b->r_new);
+    free(b->log_pp);
     free(b->post_mu);
     free(b->post_kappa);
     free(b->post_alpha);
     free(b->post_beta);
-    free(b->ss_n);
-    free(b->ss_sum);
-    free(b->ss_sum2);
     memset(b, 0, sizeof(*b));
-}
-
-static void bocpd_naive_reset(bocpd_naive_t *b)
-{
-    memset(b->r, 0, b->max_len * sizeof(double));
-    memset(b->r_new, 0, b->max_len * sizeof(double));
-    b->t = 0;
-    b->active_len = 0;
 }
 
 static void bocpd_naive_step(bocpd_naive_t *b, double x)
@@ -167,121 +178,92 @@ static void bocpd_naive_step(bocpd_naive_t *b, double x)
     size_t n = b->active_len;
     double h = b->hazard;
     double omh = 1.0 - h;
-    
-    if (b->t == 0)
-    {
-        b->r[0] = 1.0;
-        b->post_mu[0] = (b->kappa0 * b->mu0 + x) / (b->kappa0 + 1.0);
-        b->post_kappa[0] = b->kappa0 + 1.0;
-        b->post_alpha[0] = b->alpha0 + 0.5;
-        b->post_beta[0] = b->beta0 + 0.5 * b->kappa0 * (x - b->mu0) * (x - b->mu0) / (b->kappa0 + 1.0);
-        b->ss_n[0] = 1.0;
-        b->ss_sum[0] = x;
-        b->ss_sum2[0] = x * x;
-        b->active_len = 1;
-        b->t = 1;
-        b->map_runlength = 0;
-        b->p_changepoint = 1.0;
-        return;
-    }
-    
-    memset(b->r_new, 0, b->max_len * sizeof(double));
-    
-    double r0_sum = 0.0;
-    double max_val = 0.0;
-    size_t max_idx = 0;
-    
+
+    /* Predictive density of x under each run length */
+    double highest = -HUGE_VAL;
     for (size_t i = 0; i < n; i++)
     {
         double kappa = b->post_kappa[i];
         double mu = b->post_mu[i];
         double alpha = b->post_alpha[i];
         double beta = b->post_beta[i];
-        
+
         double nu = 2.0 * alpha;
         double sigma_sq = beta * (kappa + 1.0) / (alpha * kappa);
-        
-        double log_pp = student_t_logpdf(x, mu, nu, sigma_sq);
-        double pp = exp(log_pp);
-        
-        double r_pp = b->r[i] * pp;
-        double growth = r_pp * omh;
-        double change = r_pp * h;
-        
-        b->r_new[i + 1] = growth;
-        r0_sum += change;
-        
-        if (growth > max_val)
-        {
-            max_val = growth;
-            max_idx = i + 1;
-        }
+
+        b->log_pp[i] = student_t_logpdf(x, mu, nu, sigma_sq);
+        if (b->log_pp[i] > highest)
+            highest = b->log_pp[i];
     }
-    
+
+    /*
+     * Every run either grows by one or ends. Densities are taken relative to the
+     * largest: the factor cancels on normalizing, and an outlier can no longer
+     * underflow every one of them to zero.
+     */
+    double r0_sum = 0.0;
+    for (size_t i = 0; i < n; i++)
+    {
+        double r_pp = b->r[i] * exp(b->log_pp[i] - highest);
+
+        b->r_new[i + 1] = r_pp * omh;
+        r0_sum += r_pp * h;
+    }
     b->r_new[0] = r0_sum;
-    if (r0_sum > max_val)
-    {
-        max_idx = 0;
-    }
-    
+
+    /* The run that would reach max_len is dropped, then negligible trailing ones */
+    size_t len = (n + 1 > b->max_len) ? b->max_len : n + 1;
+
     double sum = 0.0;
-    for (size_t i = 0; i <= n; i++)
+    for (size_t i = 0; i < len; i++)
         sum += b->r_new[i];
-    
-    if (sum > 1e-300)
+
+    while (len > 1 && b->r_new[len - 1] < NAIVE_TRUNC_THRESH * sum)
+        len--;
+
+    sum = 0.0;
+    for (size_t i = 0; i < len; i++)
+        sum += b->r_new[i];
+
+    for (size_t i = 0; i < len; i++)
+        b->r[i] = b->r_new[i] / sum;
+
+    /* Run length i is run length i - 1 having absorbed x. Run length 0 is the
+     * prior: x was scored under the runs it ended, so the new run starts empty. */
+    for (size_t i = len - 1; i > 0; i--)
     {
-        for (size_t i = 0; i <= n; i++)
-            b->r[i] = b->r_new[i] / sum;
-    }
-    
-    for (size_t i = n; i > 0; i--)
-    {
-        b->post_mu[i] = b->post_mu[i-1];
-        b->post_kappa[i] = b->post_kappa[i-1];
-        b->post_alpha[i] = b->post_alpha[i-1];
-        b->post_beta[i] = b->post_beta[i-1];
-        b->ss_n[i] = b->ss_n[i-1];
-        b->ss_sum[i] = b->ss_sum[i-1];
-        b->ss_sum2[i] = b->ss_sum2[i-1];
-    }
-    
-    b->post_mu[0] = b->mu0;
-    b->post_kappa[0] = b->kappa0;
-    b->post_alpha[0] = b->alpha0;
-    b->post_beta[0] = b->beta0;
-    b->ss_n[0] = 0.0;
-    b->ss_sum[0] = 0.0;
-    b->ss_sum2[0] = 0.0;
-    
-    for (size_t i = 0; i <= n; i++)
-    {
-        double kappa_old = b->post_kappa[i];
-        double mu_old = b->post_mu[i];
-        double alpha_old = b->post_alpha[i];
-        double beta_old = b->post_beta[i];
-        
+        double kappa_old = b->post_kappa[i - 1];
+        double mu_old = b->post_mu[i - 1];
+        double alpha_old = b->post_alpha[i - 1];
+        double beta_old = b->post_beta[i - 1];
+
         double kappa_new = kappa_old + 1.0;
         double mu_new = (kappa_old * mu_old + x) / kappa_new;
         double alpha_new = alpha_old + 0.5;
         double beta_new = beta_old + 0.5 * (x - mu_old) * (x - mu_new);
-        
+
         b->post_kappa[i] = kappa_new;
         b->post_mu[i] = mu_new;
         b->post_alpha[i] = alpha_new;
         b->post_beta[i] = beta_new;
-        
-        b->ss_n[i] += 1.0;
-        b->ss_sum[i] += x;
-        b->ss_sum2[i] += x * x;
     }
-    
-    b->active_len = n + 1;
-    if (b->active_len > b->max_len)
-        b->active_len = b->max_len;
-    
+
+    b->post_mu[0] = b->mu0;
+    b->post_kappa[0] = b->kappa0;
+    b->post_alpha[0] = b->alpha0;
+    b->post_beta[0] = b->beta0;
+
+    size_t max_idx = 0;
+    for (size_t i = 1; i < len; i++)
+    {
+        if (b->r[i] > b->r[max_idx])
+            max_idx = i;
+    }
+
+    b->active_len = len;
     b->t++;
     b->map_runlength = max_idx;
-    
+
     double p = 0.0;
     size_t lim = (b->active_len < 5) ? b->active_len : 5;
     for (size_t i = 0; i < lim; i++)
@@ -298,17 +280,22 @@ static void print_separator(void)
     printf("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
 }
 
-static void test_correctness(void)
+/* Returns 1 on pass, 0 on failure */
+static int test_correctness(void)
 {
     printf("\n");
     print_separator();
     printf("  TEST 1: CORRECTNESS VERIFICATION\n");
-    printf("  Verify both implementations detect changepoints at the same time\n");
+    printf("  Verify both implementations compute the same run-length distribution\n");
     print_separator();
     printf("\n");
     
-    const int N = 200;
+    /* Long enough for the run after the changepoint to outgrow the capacity, so
+     * the comparison also covers run lengths ageing out. */
+    const int N = 600;
     const int CHANGE_POINT = 100;
+    const double MAX_P_DIFF = 1e-6;
+    const double MAX_L1 = 1e-4;
     
     double *data = malloc(N * sizeof(double));
     rng_seed(42);
@@ -320,15 +307,21 @@ static void test_correctness(void)
             data[i] = rand_normal() + 5.0;
     }
     
-    bocpd_naive_t naive;
-    bocpd_naive_init(&naive, 100.0, 0.0, 1.0, 1.0, 1.0, 256);
-    
     bocpd_asm_t optimized;
     bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
     bocpd_ultra_init(&optimized, 100.0, prior, 256);
     
+    /* The library rounds its capacity up, so the naive takes its own from it */
+    bocpd_naive_t naive;
+    bocpd_naive_init(&naive, 100.0, 0.0, 1.0, 1.0, 1.0, optimized.capacity);
+
+    double *posterior = malloc(optimized.capacity * sizeof(double));
+
     int naive_detect = -1;
     int opt_detect = -1;
+    double worst_p_diff = 0.0;
+    double worst_l1 = 0.0;
+    int map_mismatches = 0;
     
     printf("  Running both implementations on same data...\n\n");
     printf("  %5s  %8s  %8s  %8s  %8s\n", "t", "Naive_RL", "Opt_RL", "Naive_P", "Opt_P");
@@ -338,6 +331,28 @@ static void test_correctness(void)
     {
         bocpd_naive_step(&naive, data[t]);
         bocpd_ultra_step(&optimized, data[t]);
+
+        size_t n_opt = bocpd_ultra_get_posterior(&optimized, posterior, optimized.capacity);
+        size_t longest = (n_opt > naive.active_len) ? n_opt : naive.active_len;
+        double l1 = 0.0;
+        for (size_t i = 0; i < longest; i++)
+        {
+            double p_opt = (i < n_opt) ? posterior[i] : 0.0;
+            double p_naive = (i < naive.active_len) ? naive.r[i] : 0.0;
+            l1 += fabs(p_opt - p_naive);
+        }
+        if (l1 > worst_l1)
+            worst_l1 = l1;
+
+        double p_diff = fabs(naive.p_changepoint - optimized.p_changepoint);
+        if (p_diff > worst_p_diff)
+            worst_p_diff = p_diff;
+
+        /* The MAP can legitimately differ on a near tie, so compare what it points at */
+        double at_opt_map = (optimized.map_runlength < naive.active_len)
+                                ? naive.r[optimized.map_runlength] : 0.0;
+        if (at_opt_map < naive.r[naive.map_runlength] - 1e-5)
+            map_mismatches++;
         
         if (t >= CHANGE_POINT - 3 && t <= CHANGE_POINT + 5)
         {
@@ -361,17 +376,26 @@ static void test_correctness(void)
     printf("  Naive detected changepoint at:     t = %d\n", naive_detect);
     printf("  Optimized detected changepoint at: t = %d\n", opt_detect);
     printf("  True changepoint at:               t = %d\n", CHANGE_POINT);
+    printf("\n");
+    printf("  Agreement over all %d steps:\n", N);
+    printf("  Largest difference in P(changepoint):  %.2e  (limit %.0e)\n", worst_p_diff, MAX_P_DIFF);
+    printf("  Largest L1 distance of distributions:  %.2e  (limit %.0e)\n", worst_l1, MAX_L1);
+    printf("  Steps with a different MAP run length: %d\n", map_mismatches);
     
     int naive_ok = (naive_detect >= CHANGE_POINT - 5 && naive_detect <= CHANGE_POINT + 5);
     int opt_ok = (opt_detect >= CHANGE_POINT - 10 && opt_detect <= CHANGE_POINT + 10);
-    int pass = naive_ok && opt_ok;
+    int agree_ok = (worst_p_diff <= MAX_P_DIFF && worst_l1 <= MAX_L1 && map_mismatches == 0);
+    int pass = naive_ok && opt_ok && agree_ok;
     
-    printf("\n  Result: %s\n", pass ? "PASS - Both implementations detect changepoint correctly" 
-                                   : "FAIL - Detection outside expected range");
+    printf("\n  Result: %s\n", pass ? "PASS - Both implementations agree and detect the changepoint"
+                                   : "FAIL - Implementations disagree or detection is outside the expected range");
     
     bocpd_naive_free(&naive);
     bocpd_ultra_free(&optimized);
+    free(posterior);
     free(data);
+
+    return pass;
 }
 
 static void test_single_detector_throughput(void)
@@ -574,8 +598,10 @@ static void test_large_scale(void)
     
     const int N_DETECTORS = 380;
     const int N_STEPS = 500;
+    const int N_AFTER = 15;
     
     double **data = malloc(N_DETECTORS * sizeof(double*));
+    int *change_at = malloc(N_DETECTORS * sizeof(int));
     rng_seed(99999);
     
     int n_with_change = N_DETECTORS / 10;
@@ -583,11 +609,11 @@ static void test_large_scale(void)
     for (int i = 0; i < N_DETECTORS; i++)
     {
         data[i] = malloc(N_STEPS * sizeof(double));
-        int change_at = (i < n_with_change) ? (100 + (i * 7) % 300) : -1;
+        change_at[i] = (i < n_with_change) ? (100 + (i * 7) % 300) : -1;
         
         for (int j = 0; j < N_STEPS; j++)
         {
-            double mean = (change_at > 0 && j >= change_at) ? 3.0 : 0.0;
+            double mean = (change_at[i] > 0 && j >= change_at[i]) ? 3.0 : 0.0;
             data[i][j] = rand_normal() + mean;
         }
     }
@@ -601,20 +627,12 @@ static void test_large_scale(void)
     
     double t0 = get_time_ms();
     
-    int changepoints_detected = 0;
-    
     for (int t = 0; t < N_STEPS; t++)
     {
         for (int i = 0; i < N_DETECTORS; i++)
         {
             bocpd_ultra_step(&pool.detectors[i], data[i][t]);
         }
-    }
-    
-    for (int i = 0; i < N_DETECTORS; i++)
-    {
-        if (pool.detectors[i].map_runlength < N_STEPS / 2)
-            changepoints_detected++;
     }
     
     double t1 = get_time_ms();
@@ -624,11 +642,33 @@ static void test_large_scale(void)
     double throughput = total_obs / (processing_time / 1000.0);
     double per_step = processing_time / N_STEPS;
     
+    /*
+     * Whether each shift was found, replayed outside the timed region and judged
+     * as test_bocpd_fast.c does: N_AFTER observations into the new run, the MAP
+     * run length should be about N_AFTER. map_runlength at the end of the series
+     * cannot be used, because by then a run can be longer than the capacity.
+     */
+    int changepoints_detected = 0;
+
+    for (int i = 0; i < n_with_change; i++)
+    {
+        bocpd_asm_t *det = &pool.detectors[i];
+
+        bocpd_ultra_reset(det);
+        for (int t = 0; t < change_at[i] + N_AFTER; t++)
+            bocpd_ultra_step(det, data[i][t]);
+
+        long error = (long)det->map_runlength - N_AFTER;
+        if (error >= -3 && error <= 3)
+            changepoints_detected++;
+    }
+
     bocpd_pool_free(&pool);
     
     for (int i = 0; i < N_DETECTORS; i++)
         free(data[i]);
     free(data);
+    free(change_at);
     
     printf("  Configuration:\n");
     printf("    Instruments:          %d\n", N_DETECTORS);
@@ -678,12 +718,18 @@ int main(void)
     printf("          BOCPD PERFORMANCE COMPARISON: NAIVE vs OPTIMIZED V3.1\n");
     printf("================================================================================\n");
     
-    //test_correctness();
+    int correct = test_correctness();
     test_single_detector_throughput();
     test_multi_detector_throughput();
     test_large_scale();
     print_summary();
     
+    if (!correct)
+    {
+        printf("  FAILED: the correctness verification did not pass.\n\n");
+        return 1;
+    }
+
     printf("  All tests completed.\n\n");
     
     return 0;

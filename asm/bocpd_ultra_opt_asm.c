@@ -311,6 +311,21 @@ static void start_fresh(bocpd_asm_t *b)
     b->p_changepoint = 0.0;
 }
 
+/**
+ * @brief Whether x is neither NaN nor infinite.
+ *
+ * Both have every exponent bit set. The bits are tested, not the value, so that
+ * the check survives a build that assumes finite math, which may delete a
+ * floating-point comparison.
+ */
+static inline int is_finite(double x)
+{
+    uint64_t bits;
+
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
 /*=============================================================================
  * FAST MATHEMATICAL FUNCTIONS
  *
@@ -337,8 +352,11 @@ static void start_fresh(bocpd_asm_t *b)
  * of 2^52 gives 2^52 + integer, and subtracting recovers it, which AVX2 otherwise
  * has no instruction for.
  *
- * NaN and infinity come back finite and very large, which is how a non-finite
- * observation ends up with almost no probability. See bocpd_ultra_step().
+ * +infinity comes back as about 710, not as infinity. β overflows when an
+ * observation is too large to square, and this is what leaves that run with
+ * almost no probability instead of putting infinities into the weights. NaN must
+ * not get here, because its result depends on its sign bit: bocpd_ultra_step()
+ * keeps non-finite observations out.
  */
 static inline __m256d log_avx2(__m256d x)
 {
@@ -538,11 +556,16 @@ void bocpd_ultra_reset(bocpd_asm_t *b)
  * @brief Process a single observation.
  *
  * NON-FINITE OBSERVATIONS:
- * A NaN or infinity poisons every existing hypothesis, because each one absorbs
- * the observation. Their densities then fall below 1e-150, so the hypothesis
- * started by that step takes over on the next finite observation, and the
- * detector carries on as though a changepoint had just happened. No special case
- * is needed: the log and exp above stay finite throughout.
+ * A NaN or infinity discards all history: the detector restarts from the prior
+ * and reports run length 0 with p_changepoint = 1, as though a changepoint had
+ * just happened. It has to be a special case. Left to the arithmetic, a NaN with
+ * its sign bit set (what x86 produces for 0.0 / 0.0) or two infinities in a row
+ * give the runs that absorbed them a huge density instead of a tiny one, and
+ * those runs outweigh every new one until they age out at capacity.
+ *
+ * A finite observation too large to square needs no special case. It overflows
+ * β in every run, their densities fall below 1e-150, and the run started by that
+ * step takes over on the next ordinary observation.
  *
  * @param b  Pointer to detector (NULL-safe)
  * @param x  New observation value
@@ -550,6 +573,16 @@ void bocpd_ultra_reset(bocpd_asm_t *b)
 void bocpd_ultra_step(bocpd_asm_t *b, double x)
 {
     if (!b) return;
+
+    if (!is_finite(x))
+    {
+        const size_t t = b->t;
+
+        start_fresh(b);
+        b->t = t + 1;
+        b->p_changepoint = 1.0;
+        return;
+    }
 
     const size_t cap = b->capacity;
     const size_t n = b->active_len;
@@ -579,36 +612,68 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
     __m256d sum_acc = _mm256_setzero_pd();
     __m256d best_acc = _mm256_setzero_pd();
 
-    /* Index i has c = i observations, so the tables and the state line up. */
-    for (size_t i = 0; i < n_padded; i += 4)
+    /*
+     * Each block of run lengths goes through two loops, not one. Fused, an
+     * iteration is a single dependency chain through the divide and both
+     * polynomials, long enough that the processor keeps only a few iterations in
+     * flight at once. Ending the first loop at ln p roughly halves the chain, so
+     * more iterations overlap, and that outweighs the store and reload it adds: a
+     * step takes a fifth to a quarter less time.
+     *
+     * Working in blocks keeps the buffer between the loops small enough to live
+     * on the stack and stay in the L1 cache. Of 32 to 256 run lengths per block,
+     * 64 measured fastest, by a few percent.
+     */
+    enum { BLOCK = 64 };
+
+    /* Aligned by hand, because MinGW GCC before 16 cannot align the stack past 16
+     * bytes. A double array is 8-byte aligned, so 3 spare entries are enough. */
+    double ln_p_storage[BLOCK + 3];
+    double *const ln_p_block =
+        (double *)(((uintptr_t)ln_p_storage + 31) & ~(uintptr_t)31);
+
+    for (size_t start = 0; start < n_padded; start += BLOCK)
     {
-        __m256d mu_old = _mm256_loadu_pd(mu + i);
-        __m256d z = _mm256_sub_pd(x_vec, mu_old);
+        const size_t end = (n_padded - start < BLOCK) ? n_padded : start + BLOCK;
 
-        __m256d beta_new = _mm256_fmadd_pd(_mm256_load_pd(beta_gain + i),
-                                           _mm256_mul_pd(z, z),
-                                           _mm256_loadu_pd(beta + i));
-        __m256d ln_beta_new = log_avx2(beta_new);
+        /* Update each run's posterior and score x under it. Index i has c = i
+         * observations, so the tables and the state line up. */
+        for (size_t i = start; i < end; i += 4)
+        {
+            __m256d mu_old = _mm256_loadu_pd(mu + i);
+            __m256d z = _mm256_sub_pd(x_vec, mu_old);
 
-        /* ln p = K + α·(ln β - ln β_new) - ½·ln β_new */
-        __m256d ln_p = _mm256_fmadd_pd(
-            _mm256_load_pd(alpha + i),
-            _mm256_sub_pd(_mm256_loadu_pd(ln_beta + i), ln_beta_new),
-            _mm256_fnmadd_pd(half, ln_beta_new, _mm256_load_pd(log_norm + i)));
+            __m256d beta_new = _mm256_fmadd_pd(_mm256_load_pd(beta_gain + i),
+                                               _mm256_mul_pd(z, z),
+                                               _mm256_loadu_pd(beta + i));
+            __m256d ln_beta_new = log_avx2(beta_new);
+
+            /* ln p = K + α·(ln β - ln β_new) - ½·ln β_new */
+            __m256d ln_p = _mm256_fmadd_pd(
+                _mm256_load_pd(alpha + i),
+                _mm256_sub_pd(_mm256_loadu_pd(ln_beta + i), ln_beta_new),
+                _mm256_fnmadd_pd(half, ln_beta_new, _mm256_load_pd(log_norm + i)));
+
+            _mm256_store_pd(ln_p_block + (i - start), ln_p);
+            _mm256_storeu_pd(mu + i,
+                             _mm256_fmadd_pd(z, _mm256_load_pd(mu_gain + i), mu_old));
+            _mm256_storeu_pd(beta + i, beta_new);
+            _mm256_storeu_pd(ln_beta + i, ln_beta_new);
+        }
 
         /* P(r, x) = P(r) × p(x | r), normalizing last step's weights on the way */
-        __m256d joint = _mm256_mul_pd(
-            _mm256_mul_pd(_mm256_loadu_pd(weight + i), inv_total),
-            exp_avx2(ln_p));
-        __m256d growth = _mm256_mul_pd(joint, omh);
+        for (size_t i = start; i < end; i += 4)
+        {
+            __m256d joint = _mm256_mul_pd(
+                _mm256_mul_pd(_mm256_loadu_pd(weight + i), inv_total),
+                exp_avx2(_mm256_load_pd(ln_p_block + (i - start))));
+            __m256d growth = _mm256_mul_pd(joint, omh);
 
-        sum_acc = _mm256_add_pd(sum_acc, joint);
-        best_acc = _mm256_max_pd(best_acc, growth);
+            sum_acc = _mm256_add_pd(sum_acc, joint);
+            best_acc = _mm256_max_pd(best_acc, growth);
 
-        _mm256_storeu_pd(weight + i, growth);
-        _mm256_storeu_pd(mu + i, _mm256_fmadd_pd(z, _mm256_load_pd(mu_gain + i), mu_old));
-        _mm256_storeu_pd(beta + i, beta_new);
-        _mm256_storeu_pd(ln_beta + i, ln_beta_new);
+            _mm256_storeu_pd(weight + i, growth);
+        }
     }
 
     const double total = sum_lanes(sum_acc);
