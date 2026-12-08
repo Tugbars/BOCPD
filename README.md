@@ -1,4 +1,4 @@
-# BOCPD Ultra
+# BOCPD 
 
 **Bayesian online changepoint detection in C, with an AVX2 kernel that costs about one nanosecond per run length per observation.**
 
