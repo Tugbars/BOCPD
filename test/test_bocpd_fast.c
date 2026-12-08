@@ -9,6 +9,14 @@
  */
 
 #include "bocpd_asm.h"
+
+/* The header must not define names that belong to the program including it.
+ * It once defined both of these, and a program with a helper called
+ * aligned_free had it silently turned into a redefinition of free(). */
+#if defined(aligned_alloc) || defined(aligned_free)
+#error "bocpd_asm.h defines an allocation macro"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -440,6 +448,9 @@ static double compare_with_reference(const reference_case_t *c, unsigned seed,
  * Capacity 32 runs through every path that bookkeeping can break: stationary data
  * reaches capacity at once and stays there, hypotheses age out on every step, and
  * the state arrays are copied back up every 32 steps.
+ *
+ * Capacities 40 and 104 are not powers of two, and each holds more run lengths
+ * than the head has room to move through, so the copy back up overlaps itself.
  */
 static int test_matches_exact_reference(void)
 {
@@ -452,6 +463,8 @@ static int test_matches_exact_reference(void)
     const bocpd_prior_t uneven = {-1.0, 5.0, 0.6, 3.0};
     const reference_case_t cases[] = {
         {"stationary at capacity", 32, 100.0, 1.0, 0, 0, unit},
+        {"capacity 40, stationary", 40, 100.0, 1.0, 0, 0, unit},
+        {"capacity 104, shifts", 100, 100.0, 1.0, 100, 0, unit},
         {"stationary, long runs", 256, 250.0, 1.0, 0, 0, unit},
         {"mean shifts", 256, 100.0, 1.0, 100, 0, unit},
         {"50 sigma outliers", 64, 100.0, 1.0, 0, 97, unit},
@@ -810,9 +823,76 @@ static int test_invalid_config(void)
     ok = ok && bocpd_grid_init(&grid, 5, INFINITY, 100.0, good, 64) == -1;
     ok = ok && bocpd_grid_init(&grid, 100, 1e10, 100.0, good, 64) == -1;
 
+    /* Sizes no machine can hold are refused before anything is computed from
+     * them. A negative count passed by mistake arrives as one of these. */
+    ok = ok && bocpd_ultra_init(&cpd, 100.0, good, SIZE_MAX) == -1;
+    ok = ok && bocpd_ultra_init(&cpd, 100.0, good, SIZE_MAX / 2) == -1;
+    ok = ok && bocpd_pool_init(&pool, 4, 100.0, good, SIZE_MAX) == -1;
+    ok = ok && bocpd_pool_init(&pool, SIZE_MAX, 100.0, good, 64) == -1;
+    ok = ok && bocpd_pool_init(&pool, SIZE_MAX / 64, 100.0, good, 64) == -1;
+    ok = ok && bocpd_grid_init(&grid, 5, 10.0, 100.0, good, SIZE_MAX) == -1;
+    ok = ok && bocpd_grid_init(&grid, SIZE_MAX / 64, 10.0, 100.0, good, 64) == -1;
+
+    /* The dangerous count is the one whose byte total wraps round to almost
+     * nothing: the allocation would succeed and the detectors be written past it */
+    const size_t wraps = SIZE_MAX / sizeof(bocpd_asm_t) + 1;
+
+    ok = ok && bocpd_pool_init(&pool, wraps, 100.0, good, 64) == -1;
+    ok = ok && bocpd_grid_init(&grid, wraps, 10.0, 100.0, good, 64) == -1;
+
     if (!ok)
     {
         printf("FAIL: an invalid configuration was accepted\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+/*
+ * The capacity is the request rounded up to a multiple of 8, and never below 32,
+ * whether the detector stands alone or sits in a pool or a grid. It was once
+ * rounded up to a power of two, which could double the memory for nothing.
+ */
+static int test_capacity(void)
+{
+    printf("=== Test: Capacity ===\n");
+
+    const struct { size_t asked; size_t expected; } cases[] = {
+        {16, 32}, {32, 32}, {33, 40}, {100, 104},
+        {1000, 1000}, {1024, 1024}, {1025, 1032},
+    };
+    const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
+    const bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+    int ok = 1;
+
+    for (size_t c = 0; c < n_cases; c++)
+    {
+        bocpd_asm_t cpd;
+        bocpd_pool_t pool;
+        bocpd_grid_t grid;
+
+        if (bocpd_ultra_init(&cpd, 100.0, prior, cases[c].asked) != 0 ||
+            bocpd_pool_init(&pool, 3, 100.0, prior, cases[c].asked) != 0 ||
+            bocpd_grid_init(&grid, 3, 10.0, 100.0, prior, cases[c].asked) != 0)
+        {
+            printf("FAIL: Could not initialize detectors\n\n");
+            return -1;
+        }
+
+        ok = ok && cpd.capacity == cases[c].expected &&
+             pool.detectors[2].capacity == cases[c].expected &&
+             grid.pool.detectors[2].capacity == cases[c].expected;
+
+        bocpd_ultra_free(&cpd);
+        bocpd_pool_free(&pool);
+        bocpd_grid_free(&grid);
+    }
+
+    if (!ok)
+    {
+        printf("FAIL: a request did not get the capacity it should\n\n");
         return -1;
     }
 
@@ -1418,6 +1498,7 @@ int main(void)
     failures += (test_non_finite_input() != 0);
     failures += (test_units_do_not_change_truncation() != 0);
     failures += (test_invalid_config() != 0);
+    failures += (test_capacity() != 0);
     failures += (test_grid_matches_separate_detectors() != 0);
     failures += (test_grid_follows_scale() != 0);
 

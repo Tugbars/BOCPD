@@ -106,9 +106,9 @@
  * A run of length r becomes a run of length r+1 by moving the head one slot
  * down, not by moving the data: index i always lives at address head + i, and
  * the new run length 0 is written at head - 1. That removes the ping-pong
- * buffers and shifted stores earlier versions needed. The arrays are twice the
- * capacity, so the head reaches 0 and the live data is copied back up only once
- * every `capacity` steps.
+ * buffers and shifted stores earlier versions needed. The arrays hold a quarter
+ * more than the capacity, so the head reaches 0 and the live data is copied back
+ * up once every capacity / 4 steps.
  *
  * DEFERRED NORMALIZATION
  * ----------------------
@@ -165,6 +165,10 @@
 #include <string.h>
 #include <immintrin.h>
 
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+
 /* Pool detectors rely on this to stay on separate cache lines; see the padding
  * note in bocpd_asm_t. If this fires after adding a field, resize reserved_pad. */
 typedef char bocpd_asm_size_is_cache_line_multiple[
@@ -174,22 +178,46 @@ typedef char bocpd_asm_size_is_cache_line_multiple[
  * MEMORY LAYOUT
  *
  * Tables: four arrays of `capacity` doubles, indexed by observation count.
- * State:  four arrays of STATE_DOUBLES(capacity) doubles, indexed by head + i.
+ * State:  four arrays of state_doubles(capacity) doubles, indexed by head + i.
  *
- * The head runs from capacity down to 0 and at most capacity entries are live,
- * so 2 × capacity slots always suffice. The extra 16 doubles keep the four state
- * arrays from starting at the same offset within a 4 KB page, which would make
- * them compete for the same cache sets and alias each other's stores.
+ * CAPACITY
+ * The capacity is the requested run length rounded up to a multiple of 8. The
+ * tables are read four entries at a time with aligned loads, and in a pool each
+ * detector's state has to start on a cache line of its own. A multiple of 8
+ * gives both. Nothing here needs a power of two.
+ *
+ * HEAD ROOM
+ * The head starts head_room(capacity) slots up and moves down one slot per
+ * step. When it reaches 0 the live state is copied back up, so the room decides
+ * how often that happens and how much larger than the capacity the arrays are.
+ * A quarter of the capacity is enough: with room for the whole capacity, which
+ * doubles the arrays, a step measured no faster. Below 32 slots the copies
+ * begin to show, so that is the least.
+ *
+ * The extra 16 doubles keep the four state arrays from starting at the same
+ * offset within a 4 KB page, which would make them compete for the same cache
+ * sets and alias each other's stores.
  *=============================================================================*/
 
-#define STATE_DOUBLES(cap) (2 * (cap) + 16)
+/* The largest request whose byte counts cannot overflow a size_t. No machine
+ * holds this much: a request this size fails in the allocator, not here. */
+#define MAX_RUN_LENGTH (SIZE_MAX / 256)
 
 static size_t round_capacity(size_t max_run_length)
 {
-    size_t cap = 32;
-    while (cap < max_run_length)
-        cap <<= 1;
-    return cap;
+    size_t cap = (max_run_length + 7) & ~(size_t)7;
+    return cap < 32 ? 32 : cap;
+}
+
+static size_t head_room(size_t cap)
+{
+    size_t room = cap / 4;
+    return room < 32 ? 32 : room;
+}
+
+static size_t state_doubles(size_t cap)
+{
+    return cap + head_room(cap) + 16;
 }
 
 static size_t table_bytes(size_t cap)
@@ -199,7 +227,7 @@ static size_t table_bytes(size_t cap)
 
 static size_t state_bytes(size_t cap)
 {
-    return 4 * STATE_DOUBLES(cap) * sizeof(double);
+    return 4 * state_doubles(cap) * sizeof(double);
 }
 
 static void *alloc_zeroed(size_t bytes)
@@ -228,7 +256,8 @@ static void free_aligned(void *p)
 static int config_is_valid(double hazard_lambda, bocpd_prior_t prior,
                            size_t max_run_length)
 {
-    return hazard_lambda > 0.0 && max_run_length >= 16 &&
+    return hazard_lambda > 0.0 &&
+           max_run_length >= 16 && max_run_length <= MAX_RUN_LENGTH &&
            prior.kappa0 > 0.0 && prior.alpha0 > 0.0 && prior.beta0 > 0.0;
 }
 
@@ -284,9 +313,9 @@ static void configure(bocpd_asm_t *b, double hazard_lambda, bocpd_prior_t prior,
     b->tbl_mu_gain = tables + 3 * cap;
 
     b->mu = state;
-    b->beta = state + STATE_DOUBLES(cap);
-    b->ln_beta = state + 2 * STATE_DOUBLES(cap);
-    b->weight = state + 3 * STATE_DOUBLES(cap);
+    b->beta = state + state_doubles(cap);
+    b->ln_beta = state + 2 * state_doubles(cap);
+    b->weight = state + 3 * state_doubles(cap);
 }
 
 /**
@@ -297,7 +326,7 @@ static void configure(bocpd_asm_t *b, double hazard_lambda, bocpd_prior_t prior,
  */
 static void start_fresh(bocpd_asm_t *b)
 {
-    size_t head = b->capacity;
+    size_t head = head_room(b->capacity);
 
     b->head = head;
     b->active_len = 1;
@@ -494,7 +523,8 @@ static inline size_t find_value(const double *values, size_t n_padded, double va
  * @param b              Pointer to detector struct (caller-allocated)
  * @param hazard_lambda  Expected run length between changepoints (λ > 0)
  * @param prior          Prior distribution parameters (μ₀, κ₀, α₀, β₀)
- * @param max_run_length Maximum run length to track (will be rounded to power of 2)
+ * @param max_run_length Maximum run length to track (rounded up to a multiple
+ *                       of 8)
  *
  * @return 0 on success, -1 on failure (invalid params or allocation failure)
  */
@@ -691,12 +721,16 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
     size_t new_head;
     if (head == 0)
     {
-        size_t bytes = n * sizeof(double);
-        memcpy(b->mu + cap, b->mu, bytes);
-        memcpy(b->beta + cap, b->beta, bytes);
-        memcpy(b->ln_beta + cap, b->ln_beta, bytes);
-        memcpy(b->weight + cap, b->weight, bytes);
-        new_head = cap - 1;
+        /* Back up to where the head started. The two ranges overlap whenever
+         * more run lengths are alive than there is head room. */
+        const size_t room = head_room(cap);
+        const size_t bytes = n * sizeof(double);
+
+        memmove(b->mu + room, b->mu, bytes);
+        memmove(b->beta + room, b->beta, bytes);
+        memmove(b->ln_beta + room, b->ln_beta, bytes);
+        memmove(b->weight + room, b->weight, bytes);
+        new_head = room - 1;
     }
     else
     {
@@ -817,7 +851,8 @@ size_t bocpd_ultra_get_posterior(const bocpd_asm_t *b, double *out, size_t max_l
  * @param n_detectors    Number of detectors to create
  * @param hazard_lambda  Expected run length between changepoints (shared by all)
  * @param prior          Prior distribution parameters (shared by all)
- * @param max_run_length Maximum run length to track (rounded to power of 2)
+ * @param max_run_length Maximum run length to track (rounded up to a multiple
+ *                       of 8)
  *
  * @return 0 on success, -1 on failure
  */
@@ -833,6 +868,11 @@ int bocpd_pool_init(bocpd_pool_t *pool, size_t n_detectors,
 
     size_t cap = round_capacity(max_run_length);
     size_t bytes_per_detector = state_bytes(cap);
+
+    /* More detectors than a size_t can count the bytes of */
+    if (n_detectors > (SIZE_MAX - table_bytes(cap) - 64) /
+                          (sizeof(bocpd_asm_t) + bytes_per_detector))
+        return -1;
 
     /* Keep what follows the struct array 64-byte aligned */
     size_t struct_size = (n_detectors * sizeof(bocpd_asm_t) + 63) & ~(size_t)63;
@@ -959,7 +999,8 @@ static size_t middle_of(size_t n_detectors)
  * @param beta0_ratio    Factor between neighbouring values of beta0 (above 1)
  * @param hazard_lambda  Expected run length between changepoints (shared by all)
  * @param prior          Prior parameters; beta0 is the middle of the grid
- * @param max_run_length Maximum run length to track (rounded to power of 2)
+ * @param max_run_length Maximum run length to track (rounded up to a multiple
+ *                       of 8)
  *
  * @return 0 on success, -1 on failure
  */

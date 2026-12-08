@@ -125,8 +125,8 @@
  *
  * MAX RUN LENGTH:
  * - Set to maximum expected segment length + safety margin
- * - Will be rounded up to next power of 2
- * - Memory usage: about 25 KB per detector per 256 max run length (17 KB in a pool)
+ * - Will be rounded up to a multiple of 8
+ * - Memory usage: about 19 KB per detector per 256 max run length (11 KB in a pool)
  *
  * =============================================================================
  * INTERPRETING OUTPUT
@@ -173,8 +173,8 @@
  * - 1000 active run lengths: ~900K observations/second
  *
  * MEMORY:
- * - Per detector: 64 bytes per capacity slot for state
- * - Tables: 32 bytes per capacity slot, one copy shared by a whole pool
+ * - Per detector: 40 bytes per run length for state
+ * - Tables: 32 bytes per run length, one copy shared by a whole pool
  *
  * LATENCY:
  * - bocpd_ultra_step: ~0.1us at 64 active run lengths, ~1.1us at 1000
@@ -209,29 +209,6 @@
 
 #ifdef __cplusplus
 extern "C" {
-#endif
-
-/*=============================================================================
- * PLATFORM-SPECIFIC MEMORY ALLOCATION
- *=============================================================================
- *
- * AVX2 requires 32-byte aligned memory for optimal performance.
- * Windows and POSIX have different aligned allocation APIs.
- *
- * Windows: _aligned_malloc(size, alignment) / _aligned_free(ptr)
- * POSIX:   aligned_alloc(alignment, size) / free(ptr)
- *          (Note: POSIX has alignment first, Windows has size first!)
- *
- * We provide a unified interface via these macros.
- *============================================================================*/
-
-#ifdef _WIN32
-#include <malloc.h>
-#define aligned_alloc(align, size) _aligned_malloc((size), (align))
-#define aligned_free(ptr) _aligned_free(ptr)
-#else
-#include <stdlib.h>
-#define aligned_free(ptr) free(ptr)
 #endif
 
 /*=============================================================================
@@ -327,7 +304,7 @@ typedef struct bocpd_asm {
      * Configuration (set once at init, read-only thereafter)
      *------------------------------------------------------------------------*/
 
-    size_t capacity;       /**< Maximum run length (rounded to power of 2).
+    size_t capacity;       /**< Maximum run length (rounded up to a multiple of 8).
                                 Memory allocated for this many run lengths. */
 
     double hazard;         /**< Hazard rate H = 1/λ. Probability of changepoint
@@ -481,7 +458,7 @@ typedef struct bocpd_pool {
  *
  * COST:
  * A step takes the time of n single detectors. The tables do not depend on
- * beta0, so the grid keeps one copy: 64 bytes per run length for each detector,
+ * beta0, so the grid keeps one copy: 40 bytes per run length for each detector,
  * and 32 per run length once.
  *
  *============================================================================*/
@@ -512,10 +489,12 @@ typedef struct bocpd_grid {
  * @param hazard_lambda  Expected run length between changepoints (λ > 0).
  *                       Hazard rate H = 1/λ.
  * @param prior          Prior distribution parameters
- * @param max_run_length Maximum run length to track (rounded to power of 2)
+ * @param max_run_length Maximum run length to track (rounded up to a multiple
+ *                       of 8)
  *
  * @return 0 on success, -1 on failure: hazard_lambda, kappa0, alpha0 or beta0
- *         not positive, max_run_length below 16, or allocation failure
+ *         not positive, max_run_length below 16 or too large to size the
+ *         arrays for, or allocation failure
  *
  * @note max_run_length should be larger than the longest expected segment.
  *       Memory usage scales linearly with max_run_length.
@@ -613,7 +592,7 @@ static inline double bocpd_ultra_get_predictive(const bocpd_asm_t *b) {
  * @param n_detectors    Number of detectors to create
  * @param hazard_lambda  Expected run length (shared by all detectors)
  * @param prior          Prior parameters (shared by all detectors)
- * @param max_run_length Maximum run length (rounded to power of 2)
+ * @param max_run_length Maximum run length (rounded up to a multiple of 8)
  *
  * @return 0 on success, -1 on failure
  */
@@ -670,7 +649,7 @@ bocpd_asm_t *bocpd_pool_get(bocpd_pool_t *pool, size_t index);
  * @param hazard_lambda  Expected run length (shared by all detectors)
  * @param prior          Prior parameters. beta0 is the middle of the grid; the
  *                       other three are shared by all detectors
- * @param max_run_length Maximum run length (rounded to power of 2)
+ * @param max_run_length Maximum run length (rounded up to a multiple of 8)
  *
  * @return 0 on success, -1 on failure: anything bocpd_pool_init() rejects, a
  *         beta0_ratio that is not above 1, or a grid whose ends fall outside

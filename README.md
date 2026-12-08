@@ -165,7 +165,7 @@ The three arguments that matter:
 
 - **`hazard_lambda`** is how many observations you expect between changes. Smaller values make the detector quicker to declare one, and more prone to false alarms.
 - **`prior`** is what a run looks like before it has any data. `mu0` is its expected mean and `kappa0` is how many observations that guess is worth. `beta0 / alpha0` is roughly its expected variance, so scale `beta0` to your data. It is the value that matters most: far too large and the detector can miss every change, far too small and it sees them late.
-- **`max_run_length`** is the longest run the detector can track, rounded up to a power of two. Each run length takes 96 bytes, or 64 in a pool. Set it well above the longest run you expect. When a run outgrows it, the hypothesis that gets dropped is the true one, and `map_runlength` falls as though something had changed.
+- **`max_run_length`** is the longest run the detector can track, rounded up to a multiple of 8. Each run length takes 72 bytes, or 40 in a pool. Set it well above the longest run you expect. When a run outgrows it, the hypothesis that gets dropped is the true one, and `map_runlength` falls as though something had changed.
 
 A NaN or an infinity restarts the detector, so filter out missing values first unless a gap should count as a change.
 
