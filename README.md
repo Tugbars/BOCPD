@@ -159,11 +159,12 @@ After each step the detector holds:
 | `map_runlength` | The most likely number of observations in the current run. `t - map_runlength` is the index of its first observation. |
 | `p_changepoint` | The probability that the run is at most four observations long. It reports abrupt changes only. |
 | `bocpd_ultra_get_posterior()` | The whole distribution: the probability of each run length. |
+| `predictive` | The probability density the detector gave the latest observation before seeing it. A grid uses it to score its detectors. |
 
 The three arguments that matter:
 
 - **`hazard_lambda`** is how many observations you expect between changes. Smaller values make the detector quicker to declare one, and more prone to false alarms.
-- **`prior`** is what a run looks like before it has any data. `mu0` is its expected mean and `kappa0` is how many observations that guess is worth. `beta0 / alpha0` is roughly its expected variance, so scale `beta0` to your data.
+- **`prior`** is what a run looks like before it has any data. `mu0` is its expected mean and `kappa0` is how many observations that guess is worth. `beta0 / alpha0` is roughly its expected variance, so scale `beta0` to your data. It is the value that matters most: far too large and the detector can miss every change, far too small and it sees them late.
 - **`max_run_length`** is the longest run the detector can track, rounded up to a power of two. Each run length takes 96 bytes, or 64 in a pool. Set it well above the longest run you expect. When a run outgrows it, the hypothesis that gets dropped is the true one, and `map_runlength` falls as though something had changed.
 
 A NaN or an infinity restarts the detector, so filter out missing values first unless a gap should count as a change.
@@ -182,6 +183,25 @@ bocpd_pool_free(&pool);
 ```
 
 Detectors are independent of each other, so separate threads can step separate detectors. One detector must not be stepped from two threads at once.
+
+If you do not know the scale of your data in advance, a grid chooses `beta0` for you. It runs several detectors that differ only in `beta0`, scores each by how well it predicted every observation before seeing it, and points at the best one:
+
+```c
+bocpd_grid_t grid;
+
+/* Nine values of beta0, a factor of 10 apart, with prior.beta0 in the middle */
+if (bocpd_grid_init(&grid, 9, 10.0, 250.0, prior, 1024) != 0)
+    return 1;
+
+bocpd_grid_step(&grid, x);
+
+/* Read the outputs from the detector that has predicted the stream best so far */
+printf("run length %zu\n", bocpd_grid_best(&grid)->map_runlength);
+
+bocpd_grid_free(&grid);
+```
+
+A grid of n detectors takes n times as long per observation as one. Every observation counts equally towards the scores, however old, so the choice settles early and is slow to move if the scale of a stream drifts later. A grid can only choose among its own values.
 
 To build and run the tests:
 

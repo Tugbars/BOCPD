@@ -266,6 +266,7 @@ typedef struct
     double alpha[REF_CAPACITY + 1];
     double beta[REF_CAPACITY + 1];
     double p_changepoint;
+    double ln_predictive;
 } reference_t;
 
 static void reference_init(reference_t *ref, double lambda, bocpd_prior_t prior,
@@ -311,6 +312,10 @@ static void reference_step(reference_t *ref, double x)
         changepoint += joint * ref->hazard;
     }
     ref->next[0] = changepoint;
+
+    /* Every run paid the hazard into the changepoint term, so dividing it back
+     * out leaves the density of x under all of them together */
+    ref->ln_predictive = highest + log(changepoint / ref->hazard);
 
     size_t len = n + 1 > ref->capacity ? ref->capacity : n + 1;
     double sum = 0.0;
@@ -362,8 +367,12 @@ typedef struct
     bocpd_prior_t prior;
 } reference_case_t;
 
-/* Returns the largest L1 distance from the reference, or -1 on a hard failure */
-static double compare_with_reference(const reference_case_t *c, unsigned seed)
+/*
+ * Returns the largest L1 distance from the reference, or -1 on a hard failure.
+ * worst_density receives the largest error in the log of `predictive`.
+ */
+static double compare_with_reference(const reference_case_t *c, unsigned seed,
+                                     double *worst_density)
 {
     static reference_t ref;
     static double posterior[REF_CAPACITY + 1];
@@ -401,6 +410,10 @@ static double compare_with_reference(const reference_case_t *c, unsigned seed)
         if (l1 > worst)
             worst = l1;
 
+        double density_error = fabs(log(cpd.predictive) - ref.ln_predictive);
+        if (density_error > *worst_density)
+            *worst_density = density_error;
+
         /* MAP can legitimately differ on a near tie, so compare what it points at */
         double reported = cpd.map_runlength < ref.n ? ref.r[cpd.map_runlength] : 0.0;
         double highest = 0.0;
@@ -433,6 +446,7 @@ static int test_matches_exact_reference(void)
     printf("=== Test: Matches Exact Reference ===\n");
 
     const double max_l1 = 1e-4;
+    const double max_density_error = 1e-5;
     const bocpd_prior_t unit = {0.0, 1.0, 1.0, 1.0};
     const bocpd_prior_t wide = {0.0, 1.0, 1.0, 1e12};
     const bocpd_prior_t uneven = {-1.0, 5.0, 0.6, 3.0};
@@ -450,10 +464,11 @@ static int test_matches_exact_reference(void)
     for (size_t c = 0; c < n_cases; c++)
     {
         double worst = 0.0;
+        double worst_density = 0.0;
 
         for (unsigned seed = 1; seed <= 3; seed++)
         {
-            double l1 = compare_with_reference(&cases[c], 7000 + seed);
+            double l1 = compare_with_reference(&cases[c], 7000 + seed, &worst_density);
             if (l1 < 0.0)
             {
                 failed = 1;
@@ -464,14 +479,15 @@ static int test_matches_exact_reference(void)
                 worst = l1;
         }
 
-        printf("  %-24s worst L1 %.2e\n", cases[c].name, worst);
-        if (worst > max_l1)
+        printf("  %-24s worst L1 %.2e, log density off by %.2e\n", cases[c].name,
+               worst, worst_density);
+        if (worst > max_l1 || worst_density > max_density_error)
             failed = 1;
     }
 
     if (failed)
     {
-        printf("FAIL: posterior differs from the exact reference\n\n");
+        printf("FAIL: posterior or predictive differs from the exact reference\n\n");
         return -1;
     }
 
@@ -496,7 +512,7 @@ static int test_posterior_accessor(void)
     }
 
     int ok = bocpd_ultra_get_posterior(&cpd, posterior, MAX_RUN) == 1 &&
-             posterior[0] == 1.0;
+             posterior[0] == 1.0 && bocpd_ultra_get_predictive(&cpd) == 1.0;
 
     ok = ok && bocpd_ultra_get_posterior(NULL, posterior, MAX_RUN) == 0 &&
          bocpd_ultra_get_posterior(&cpd, NULL, MAX_RUN) == 0;
@@ -675,7 +691,7 @@ static int test_non_finite_input(void)
 
             if (!isfinite(x))
                 ok = ok && cpd.active_len == 1 && cpd.map_runlength == 0 &&
-                     cpd.p_changepoint == 1.0;
+                     cpd.p_changepoint == 1.0 && cpd.predictive == 1.0;
         }
 
         size_t map = bocpd_ultra_get_map(&cpd);
@@ -780,9 +796,214 @@ static int test_invalid_config(void)
     ok = ok && bocpd_ultra_init(&cpd, 0.0, good, 64) == -1;
     ok = ok && bocpd_ultra_init(&cpd, 100.0, good, 8) == -1;
 
+    /* A grid needs detectors, a ratio above 1, and ends that a double can hold */
+    bocpd_grid_t grid;
+
+    for (size_t i = 0; i < n_bad; i++)
+        ok = ok && bocpd_grid_init(&grid, 5, 10.0, 100.0, bad[i], 64) == -1;
+
+    ok = ok && bocpd_grid_init(NULL, 5, 10.0, 100.0, good, 64) == -1;
+    ok = ok && bocpd_grid_init(&grid, 0, 10.0, 100.0, good, 64) == -1;
+    ok = ok && bocpd_grid_init(&grid, 5, 1.0, 100.0, good, 64) == -1;
+    ok = ok && bocpd_grid_init(&grid, 5, 0.1, 100.0, good, 64) == -1;
+    ok = ok && bocpd_grid_init(&grid, 5, NAN, 100.0, good, 64) == -1;
+    ok = ok && bocpd_grid_init(&grid, 5, INFINITY, 100.0, good, 64) == -1;
+    ok = ok && bocpd_grid_init(&grid, 100, 1e10, 100.0, good, 64) == -1;
+
     if (!ok)
     {
         printf("FAIL: an invalid configuration was accepted\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+/*
+ * A grid is a pool whose detectors start from different values of beta0. Each
+ * must behave exactly as a detector created on its own with that value, and each
+ * score must be the sum of the logarithms of that detector's predictive. Six
+ * detectors, because the scores are updated four at a time and six leaves a
+ * partial group.
+ */
+static int test_grid_matches_separate_detectors(void)
+{
+    printf("=== Test: Grid Matches Separate Detectors ===\n");
+
+    enum { N = 6, MAX_RUN = 128, N_OBS = 2000, NAN_AT = 700 };
+    const double ratio = 10.0;
+    const double max_score_error = 1e-6;
+    const bocpd_prior_t prior = {0.5, 2.0, 1.5, 3.0};
+    bocpd_grid_t grid;
+    bocpd_asm_t alone[N];
+    double sum[N] = {0.0};
+    double before[N];
+
+    if (bocpd_grid_init(&grid, N, ratio, 100.0, prior, MAX_RUN) != 0)
+    {
+        printf("FAIL: Could not initialize the grid\n\n");
+        return -1;
+    }
+
+    for (int i = 0; i < N; i++)
+    {
+        bocpd_prior_t own = prior;
+
+        own.beta0 = prior.beta0 * pow(ratio, i - 0.5 * (N - 1));
+        if (bocpd_ultra_init(&alone[i], 100.0, own, MAX_RUN) != 0)
+        {
+            printf("FAIL: Could not initialize BOCPD\n\n");
+            return -1;
+        }
+    }
+
+    int ok = grid.n_detectors == N && grid.best == (N - 1) / 2;
+    double worst = 0.0;
+
+    srand(2024);
+    randn_reset();
+
+    for (int t = 0; ok && t < N_OBS; t++)
+    {
+        double x = t == NAN_AT ? NAN : randn(t / 250 % 2 ? 4.0 : 0.0, 1.0);
+
+        memcpy(before, grid.score, sizeof(before));
+        bocpd_grid_step(&grid, x);
+
+        for (int i = 0; i < N; i++)
+        {
+            const bocpd_asm_t *member = &grid.pool.detectors[i];
+
+            bocpd_ultra_step(&alone[i], x);
+            sum[i] += log(alone[i].predictive);
+
+            ok = ok && same_outputs(&alone[i], member) &&
+                 memcmp(&alone[i].predictive, &member->predictive, sizeof(double)) == 0;
+
+            double error = fabs(grid.score[i] - sum[i]);
+            if (error > worst)
+                worst = error;
+
+            /* No detector may score higher than the one the grid points at */
+            ok = ok && grid.score[i] <= grid.score[grid.best];
+        }
+
+        /* A NaN restarts every detector and must not move any score */
+        if (t == NAN_AT)
+            ok = ok && memcmp(before, grid.score, sizeof(before)) == 0 &&
+                 bocpd_grid_best(&grid)->active_len == 1;
+
+        ok = ok && bocpd_grid_best(&grid) == &grid.pool.detectors[grid.best];
+    }
+
+    printf("  largest difference between a score and the summed logarithms: %.2e\n", worst);
+    ok = ok && worst <= max_score_error;
+
+    /* A reset clears the scores and leaves each detector its own beta0 */
+    bocpd_grid_reset(&grid);
+    ok = ok && grid.best == (N - 1) / 2;
+
+    for (int i = 0; i < N; i++)
+    {
+        bocpd_ultra_reset(&alone[i]);
+        ok = ok && grid.score[i] == 0.0;
+    }
+
+    for (int t = 0; ok && t < 300; t++)
+    {
+        double x = randn(0.0, 1.0);
+
+        bocpd_grid_step(&grid, x);
+        for (int i = 0; i < N; i++)
+        {
+            bocpd_ultra_step(&alone[i], x);
+            ok = ok && same_outputs(&alone[i], &grid.pool.detectors[i]);
+        }
+    }
+
+    for (int i = 0; i < N; i++)
+        bocpd_ultra_free(&alone[i]);
+    bocpd_grid_free(&grid);
+
+    /* A freed grid, and no grid at all, are safe to pass */
+    bocpd_grid_step(&grid, 1.0);
+    bocpd_grid_reset(&grid);
+    bocpd_grid_free(&grid);
+    bocpd_grid_step(NULL, 1.0);
+    bocpd_grid_reset(NULL);
+    bocpd_grid_free(NULL);
+
+    if (!ok)
+    {
+        printf("FAIL: the grid disagrees with separate detectors\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+/*
+ * What a grid is for: its choice follows the scale of the data. Multiplying the
+ * data by 10 multiplies its variance by 100, which is two detectors along a grid
+ * spaced by factors of 10, and changes nothing else about the problem. So the
+ * second grid must choose two detectors higher and rank the rest the same way.
+ */
+static int test_grid_follows_scale(void)
+{
+    printf("=== Test: Grid Follows The Scale Of The Data ===\n");
+
+    enum { N = 9, MIDDLE = N / 2, MAX_RUN = 256, N_OBS = 3000, MOVED = 2 };
+    const double max_difference = 1e-4;
+    const bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+    bocpd_grid_t unit;
+    bocpd_grid_t tenfold;
+
+    if (bocpd_grid_init(&unit, N, 10.0, 100.0, prior, MAX_RUN) != 0 ||
+        bocpd_grid_init(&tenfold, N, 10.0, 100.0, prior, MAX_RUN) != 0)
+    {
+        printf("FAIL: Could not initialize the grids\n\n");
+        return -1;
+    }
+
+    srand(77);
+    randn_reset();
+
+    for (int t = 0; t < N_OBS; t++)
+    {
+        double x = randn(t / 300 % 2 ? 5.0 : 0.0, 1.0);
+
+        bocpd_grid_step(&unit, x);
+        bocpd_grid_step(&tenfold, 10.0 * x);
+    }
+
+    /* The runs have unit variance, so the choice belongs within one detector of
+     * beta0 = 1, which is the middle of the first grid */
+    int ok = unit.best + 1 >= MIDDLE && unit.best <= MIDDLE + 1 &&
+             tenfold.best == unit.best + MOVED;
+
+    double worst = 0.0;
+    for (size_t i = 0; i + MOVED < N; i++)
+    {
+        double behind = unit.score[i] - unit.score[unit.best];
+        double behind_tenfold = tenfold.score[i + MOVED] - tenfold.score[tenfold.best];
+
+        if (fabs(behind - behind_tenfold) > worst)
+            worst = fabs(behind - behind_tenfold);
+    }
+
+    printf("  data as it is chose beta0 = %g, data x 10 chose beta0 = %g\n",
+           bocpd_grid_best(&unit)->prior.beta0, bocpd_grid_best(&tenfold)->prior.beta0);
+    printf("  largest difference between the two rankings: %.2e\n", worst);
+    ok = ok && worst <= max_difference;
+
+    bocpd_grid_free(&unit);
+    bocpd_grid_free(&tenfold);
+
+    if (!ok)
+    {
+        printf("FAIL: the choice did not follow the scale\n\n");
         return -1;
     }
 
@@ -1197,6 +1418,8 @@ int main(void)
     failures += (test_non_finite_input() != 0);
     failures += (test_units_do_not_change_truncation() != 0);
     failures += (test_invalid_config() != 0);
+    failures += (test_grid_matches_separate_detectors() != 0);
+    failures += (test_grid_follows_scale() != 0);
 
     /* Single detector throughput */
     benchmark_throughput();

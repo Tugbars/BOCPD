@@ -160,6 +160,7 @@
 #endif
 
 #include "bocpd_asm.h"
+#include <float.h>
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -309,6 +310,7 @@ static void start_fresh(bocpd_asm_t *b)
     b->t = 0;
     b->map_runlength = 0;
     b->p_changepoint = 0.0;
+    b->predictive = 1.0;
 }
 
 /**
@@ -751,6 +753,7 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
     b->t++;
     b->p_changepoint = short_mass * inv_kept;
     b->map_runlength = map;
+    b->predictive = total;
 }
 
 /**
@@ -912,4 +915,167 @@ bocpd_asm_t *bocpd_pool_get(bocpd_pool_t *pool, size_t index)
     if (!pool || index >= pool->n_detectors)
         return NULL;
     return &pool->detectors[index];
+}
+
+/*=============================================================================
+ * GRID OF DETECTORS
+ *
+ * WHY A GRID?
+ * -----------
+ * beta0 says how much variance a new run is expected to have, and the right
+ * value depends on the units and the volatility of the data. A grid takes the
+ * guessing out. It runs several detectors on one stream, alike except for
+ * beta0, and scores each by the probability density it gave every observation
+ * before seeing it.
+ *
+ * The logarithms of those densities add up to the log likelihood of the stream
+ * under that detector's prior, so the highest score belongs to the prior that
+ * explains the data best.
+ *
+ * WHY IT IS A POOL
+ * ----------------
+ * The tables depend on kappa0 and alpha0 only. Detectors that differ in beta0
+ * can share one copy, so a grid is a pool whose detectors start their runs from
+ * different values.
+ *=============================================================================*/
+
+/* Scores are updated four at a time, so their array is padded to a multiple of 4 */
+static size_t score_slots(size_t n_detectors)
+{
+    return (n_detectors + 3) & ~(size_t)3;
+}
+
+/* Before any observation, the detector to read is the one given the caller's guess */
+static size_t middle_of(size_t n_detectors)
+{
+    return (n_detectors - 1) / 2;
+}
+
+/**
+ * @brief Initialize a grid of detectors that differ only in beta0.
+ *
+ * @param grid           Pointer to grid struct (caller-allocated)
+ * @param n_detectors    Number of values of beta0 to try
+ * @param beta0_ratio    Factor between neighbouring values of beta0 (above 1)
+ * @param hazard_lambda  Expected run length between changepoints (shared by all)
+ * @param prior          Prior parameters; beta0 is the middle of the grid
+ * @param max_run_length Maximum run length to track (rounded to power of 2)
+ *
+ * @return 0 on success, -1 on failure
+ */
+int bocpd_grid_init(bocpd_grid_t *grid, size_t n_detectors, double beta0_ratio,
+                    double hazard_lambda, bocpd_prior_t prior,
+                    size_t max_run_length)
+{
+    if (!grid || !is_finite(beta0_ratio) || !(beta0_ratio > 1.0))
+        return -1;
+
+    memset(grid, 0, sizeof(*grid));
+
+    if (bocpd_pool_init(&grid->pool, n_detectors, hazard_lambda, prior,
+                        max_run_length) != 0)
+        return -1;
+
+    grid->score = alloc_zeroed(score_slots(n_detectors) * sizeof(double));
+    if (!grid->score)
+    {
+        bocpd_grid_free(grid);
+        return -1;
+    }
+
+    /* Detector i is (i - middle) steps of the ratio away from the caller's beta0 */
+    const double middle = 0.5 * (double)(n_detectors - 1);
+
+    for (size_t i = 0; i < n_detectors; i++)
+    {
+        bocpd_asm_t *b = &grid->pool.detectors[i];
+        const double beta0 = prior.beta0 * pow(beta0_ratio, (double)i - middle);
+
+        /* Too many detectors for this ratio: an end of the grid has left the
+         * range of a double */
+        if (!is_finite(beta0) || beta0 < DBL_MIN)
+        {
+            bocpd_grid_free(grid);
+            return -1;
+        }
+
+        b->prior.beta0 = beta0;
+        b->ln_beta0 = log(beta0);
+        start_fresh(b);
+    }
+
+    grid->n_detectors = n_detectors;
+    grid->best = middle_of(n_detectors);
+
+    return 0;
+}
+
+/**
+ * @brief Free the grid and all its detectors.
+ *
+ * @param grid  Pointer to grid (NULL-safe)
+ */
+void bocpd_grid_free(bocpd_grid_t *grid)
+{
+    if (!grid) return;
+
+    bocpd_pool_free(&grid->pool);
+    free_aligned(grid->score);
+    memset(grid, 0, sizeof(*grid));
+}
+
+/**
+ * @brief Reset every detector and every score, keeping each detector's beta0.
+ *
+ * @param grid  Pointer to grid (NULL-safe)
+ */
+void bocpd_grid_reset(bocpd_grid_t *grid)
+{
+    if (!grid || grid->n_detectors == 0) return;
+
+    bocpd_pool_reset(&grid->pool);
+    memset(grid->score, 0, score_slots(grid->n_detectors) * sizeof(double));
+    grid->best = middle_of(grid->n_detectors);
+}
+
+/**
+ * @brief Give one observation to every detector and update the scores.
+ *
+ * A detector that restarts on a non-finite observation reports a predictive of
+ * 1, whose logarithm is 0, so such an observation leaves every score as it was.
+ *
+ * @param grid  Pointer to grid (NULL-safe)
+ * @param x     New observation value
+ */
+void bocpd_grid_step(bocpd_grid_t *grid, double x)
+{
+    if (!grid || grid->n_detectors == 0) return;
+
+    const size_t n = grid->n_detectors;
+    bocpd_asm_t *const detectors = grid->pool.detectors;
+    double *const score = grid->score;
+
+    for (size_t i = 0; i < n; i += 4)
+    {
+        /* Lanes past the last detector hold 1, whose logarithm adds nothing */
+        double density[4] = {1.0, 1.0, 1.0, 1.0};
+
+        for (size_t k = 0; k < 4 && i + k < n; k++)
+        {
+            bocpd_ultra_step(&detectors[i + k], x);
+            density[k] = detectors[i + k].predictive;
+        }
+
+        _mm256_storeu_pd(score + i,
+                         _mm256_add_pd(_mm256_loadu_pd(score + i),
+                                       log_avx2(_mm256_loadu_pd(density))));
+    }
+
+    /* On a tie the detector already being read stays the one to read */
+    size_t best = grid->best;
+    for (size_t i = 0; i < n; i++)
+        if (score[i] > score[best])
+            best = i;
+
+    grid->best = best;
 }

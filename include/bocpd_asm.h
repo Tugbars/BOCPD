@@ -109,6 +109,8 @@
  * - kappa0: Confidence in mu0 (0.1 = very weak, 10 = strong)
  * - alpha0: Usually 1-2; smaller = heavier tails in predictive
  * - beta0: Related to expected variance; beta0/alpha0 ≈ prior variance
+ * - If the scale of the data is not known in advance, a grid chooses beta0 from
+ *   the data: see bocpd_grid_t
  *
  * WEAK (NON-INFORMATIVE) PRIOR:
  *     bocpd_prior_t weak = {0.0, 0.1, 1.0, 1.0};
@@ -140,6 +142,11 @@
  *   Most likely current run length (Maximum A Posteriori estimate).
  *   - Sudden drop to 0 indicates detected changepoint
  *   - Gradual increase during stable periods
+ *
+ * predictive (double):
+ *   Probability density the detector gave the latest observation before seeing
+ *   it. Its logarithm, summed over a stream, is the log likelihood of that
+ *   stream, which is how detectors with different priors are compared.
  *
  * bocpd_ultra_get_posterior():
  *   Full probability distribution over run lengths.
@@ -349,6 +356,10 @@ typedef struct bocpd_asm {
     double p_changepoint;  /**< Changepoint probability: P(run length ≤ 4).
                                 High value (>0.5) indicates recent changepoint. */
 
+    double predictive;     /**< Probability density the detector gave the latest
+                                observation before seeing it. 1 before the first
+                                observation and after a non-finite one. */
+
     /*-------------------------------------------------------------------------
      * Internal: per-count tables, indexed by observation count. Read-only, and
      * shared by every detector in a pool.
@@ -397,7 +408,7 @@ typedef struct bocpd_asm {
      * time in bocpd_ultra_opt_asm.c.
      *------------------------------------------------------------------------*/
 
-    uint8_t reserved_pad[56];
+    uint8_t reserved_pad[48];
 
 } bocpd_asm_t;
 
@@ -441,6 +452,51 @@ typedef struct bocpd_pool {
     size_t n_detectors;      /**< Number of detectors in pool. */
     size_t bytes_per_detector; /**< Bytes of buffer space per detector. */
 } bocpd_pool_t;
+
+/*=============================================================================
+ * GRID OF DETECTORS
+ *=============================================================================
+ *
+ * beta0 says how much variance a new run is expected to have, and it is the
+ * prior value that matters most. Several orders of magnitude too large, and the
+ * detector can miss every change. As much too small, and it sees them late.
+ *
+ * A grid is for a stream whose scale is not known in advance. It runs several
+ * detectors on the same observations, alike in everything but beta0, and scores
+ * each by how well it predicted every observation before seeing it. The
+ * detector with the best score is the one to read.
+ *
+ * THE SCORE:
+ * score[i] is the sum, over the observations so far, of the logarithm of
+ * detector i's `predictive`. That is the log likelihood of the stream under
+ * detector i's prior, so the highest score belongs to the prior that explains
+ * the data best. Every observation counts the same, however old it is.
+ *
+ * THE VALUES OF BETA0:
+ * Detector i starts its runs from prior.beta0 × ratio^(i - (n - 1) / 2). The
+ * middle of the grid is the value passed in, and neighbours differ by the
+ * factor `ratio`. Five detectors a factor of 10 apart reach from a hundredth of
+ * that value to a hundred times it. A grid can only choose among its own
+ * values: if the right one lies outside, it settles on the nearest end.
+ *
+ * COST:
+ * A step takes the time of n single detectors. The tables do not depend on
+ * beta0, so the grid keeps one copy: 64 bytes per run length for each detector,
+ * and 32 per run length once.
+ *
+ *============================================================================*/
+
+/**
+ * @brief Detectors on one stream that differ only in beta0, and their scores.
+ */
+typedef struct bocpd_grid {
+    bocpd_pool_t pool;   /**< The detectors, in order of increasing beta0. */
+    double *score;       /**< score[i]: log likelihood of the stream so far under
+                              detector i. */
+    size_t n_detectors;  /**< Number of detectors. */
+    size_t best;         /**< Index of the detector with the highest score. Before
+                              any observation, the middle of the grid. */
+} bocpd_grid_t;
 
 /*=============================================================================
  * PUBLIC API - SINGLE DETECTOR
@@ -538,6 +594,11 @@ static inline double bocpd_ultra_get_change_prob(const bocpd_asm_t *b) {
     return b->p_changepoint; 
 }
 
+/** @brief Get the probability density given to the latest observation. */
+static inline double bocpd_ultra_get_predictive(const bocpd_asm_t *b) {
+    return b->predictive;
+}
+
 /*=============================================================================
  * PUBLIC API - POOL ALLOCATOR
  *============================================================================*/
@@ -592,6 +653,72 @@ void bocpd_pool_reset(bocpd_pool_t *pool);
  * @note Thread-safe: Different indices can be accessed from different threads.
  */
 bocpd_asm_t *bocpd_pool_get(bocpd_pool_t *pool, size_t index);
+
+/*=============================================================================
+ * PUBLIC API - GRID OF DETECTORS
+ *============================================================================*/
+
+/**
+ * @brief Initialize a grid of detectors that differ only in beta0.
+ *
+ * Detector i starts its runs from prior.beta0 × beta0_ratio^(i - (n - 1) / 2),
+ * so with an odd n_detectors the middle one uses prior.beta0 itself.
+ *
+ * @param grid           Pointer to grid struct (caller-allocated)
+ * @param n_detectors    Number of values of beta0 to try
+ * @param beta0_ratio    Factor between neighbouring values of beta0 (above 1)
+ * @param hazard_lambda  Expected run length (shared by all detectors)
+ * @param prior          Prior parameters. beta0 is the middle of the grid; the
+ *                       other three are shared by all detectors
+ * @param max_run_length Maximum run length (rounded to power of 2)
+ *
+ * @return 0 on success, -1 on failure: anything bocpd_pool_init() rejects, a
+ *         beta0_ratio that is not above 1, or a grid whose ends fall outside
+ *         the range of a double
+ */
+int bocpd_grid_init(bocpd_grid_t *grid, size_t n_detectors, double beta0_ratio,
+                    double hazard_lambda, bocpd_prior_t prior,
+                    size_t max_run_length);
+
+/**
+ * @brief Free the grid and all its detectors.
+ *
+ * @param grid  Pointer to grid (NULL-safe)
+ */
+void bocpd_grid_free(bocpd_grid_t *grid);
+
+/**
+ * @brief Reset every detector and every score, keeping each detector's beta0.
+ *
+ * @param grid  Pointer to grid (NULL-safe)
+ */
+void bocpd_grid_reset(bocpd_grid_t *grid);
+
+/**
+ * @brief Give one observation to every detector and update the scores.
+ *
+ * A NaN or infinity restarts every detector, as it does a single one, and
+ * leaves the scores as they were.
+ *
+ * @param grid  Pointer to grid (NULL-safe)
+ * @param x     New observation value
+ *
+ * @note One grid must not be stepped from two threads at once.
+ */
+void bocpd_grid_step(bocpd_grid_t *grid, double x);
+
+/**
+ * @brief Get the detector that has predicted the stream best so far.
+ *
+ * Read map_runlength, p_changepoint and the posterior from it as from any
+ * detector. Which detector this is can change from one step to the next, and
+ * most often does near the start of a stream.
+ *
+ * @param grid  Pointer to an initialized grid
+ */
+static inline const bocpd_asm_t *bocpd_grid_best(const bocpd_grid_t *grid) {
+    return &grid->pool.detectors[grid->best];
+}
 
 #ifdef __cplusplus
 }
