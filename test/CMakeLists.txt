@@ -11,8 +11,8 @@ message(STATUS "Building BOCPD Library - Test Suite")
 # Source Directories
 #===============================================================================
 
-set(ASM_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../asm)
-set(SCALAR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../scalar)
+set(SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+set(INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 set(TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 #===============================================================================
@@ -50,27 +50,15 @@ if(MINGW)
 endif()
 
 #===============================================================================
-# Scalar Library (Optimized, No SIMD)
-#===============================================================================
-
-add_library(bocpd_scalar STATIC
-    ${SCALAR_DIR}/bocpd.c
-    ${SCALAR_DIR}/bocpd.h
-)
-
-target_include_directories(bocpd_scalar PUBLIC ${SCALAR_DIR})
-target_compile_options(bocpd_scalar PRIVATE ${BOCPD_COMPILE_FLAGS})
-
-#===============================================================================
 # AVX2 Library
 #===============================================================================
 
 add_library(bocpd_asm STATIC
-    ${ASM_DIR}/bocpd_ultra_opt_asm.c
-    ${ASM_DIR}/bocpd_asm.h              # Optional but recommended
+    ${SRC_DIR}/bocpd_ultra_opt_asm.c
+    ${INCLUDE_DIR}/bocpd_asm.h          # Optional but recommended
 )
 
-target_include_directories(bocpd_asm PUBLIC ${ASM_DIR})
+target_include_directories(bocpd_asm PUBLIC ${INCLUDE_DIR})
 target_compile_options(bocpd_asm PRIVATE ${BOCPD_COMPILE_FLAGS})
 
 # The tables are built with log() and lgamma()
@@ -82,13 +70,13 @@ endif()
 # Test Executables
 #===============================================================================
 
-# Benchmark test (tests both scalar and AVX2)
+# Benchmark
 add_executable(bocpd_bench
     ${TEST_DIR}/bocpd_bench.c
 )
 
-target_link_libraries(bocpd_bench PRIVATE bocpd_scalar bocpd_asm)
-target_include_directories(bocpd_bench PRIVATE ${SCALAR_DIR} ${ASM_DIR})
+target_link_libraries(bocpd_bench PRIVATE bocpd_asm)
+target_include_directories(bocpd_bench PRIVATE ${INCLUDE_DIR})
 target_compile_options(bocpd_bench PRIVATE ${BOCPD_COMPILE_FLAGS})
 target_compile_definitions(bocpd_bench PRIVATE STANDALONE)
 
@@ -106,7 +94,7 @@ add_executable(test_bocpd_fast
 )
 
 target_link_libraries(test_bocpd_fast PRIVATE bocpd_asm)
-target_include_directories(test_bocpd_fast PRIVATE ${ASM_DIR})
+target_include_directories(test_bocpd_fast PRIVATE ${INCLUDE_DIR})
 target_compile_options(test_bocpd_fast PRIVATE ${BOCPD_COMPILE_FLAGS})
 target_compile_definitions(test_bocpd_fast PRIVATE STANDALONE)
 
@@ -127,7 +115,7 @@ add_executable(test_naiveBench
 )
 
 target_link_libraries(test_naiveBench PRIVATE bocpd_asm)
-target_include_directories(test_naiveBench PRIVATE ${ASM_DIR})
+target_include_directories(test_naiveBench PRIVATE ${INCLUDE_DIR})
 target_compile_options(test_naiveBench PRIVATE ${BOCPD_COMPILE_FLAGS})
 target_compile_definitions(test_naiveBench PRIVATE STANDALONE)
 
@@ -177,7 +165,7 @@ add_custom_target(run_tests
 add_custom_target(run_bench
     COMMAND bocpd_bench
     DEPENDS bocpd_bench
-    COMMENT "Running BOCPD benchmark (scalar vs AVX2)..."
+    COMMENT "Running BOCPD benchmark..."
 )
 
 # Run AVX2 tests
@@ -200,13 +188,9 @@ if(ENABLE_ASAN)
         target_compile_options(test_bocpd_fast PRIVATE ${ASAN_FLAGS})
         target_link_options(test_bocpd_fast PRIVATE ${ASAN_FLAGS})
         
-        target_compile_options(test_bocpd_scalar PRIVATE ${ASAN_FLAGS})
-        target_link_options(test_bocpd_scalar PRIVATE ${ASAN_FLAGS})
-        
         message(STATUS "AddressSanitizer ENABLED")
     else()
         target_compile_options(test_bocpd_fast PRIVATE /fsanitize=address)
-        target_compile_options(test_bocpd_scalar PRIVATE /fsanitize=address)
         message(STATUS "AddressSanitizer ENABLED (MSVC)")
     endif()
 endif()
@@ -236,8 +220,8 @@ message(STATUS "║              BOCPD Test Suite Configuration                �
 message(STATUS "╚════════════════════════════════════════════════════════════╝")
 message(STATUS "")
 message(STATUS "Directories:")
-message(STATUS "  AVX2 sources:    ${ASM_DIR}")
-message(STATUS "  Scalar sources:  ${SCALAR_DIR}")
+message(STATUS "  Sources:         ${SRC_DIR}")
+message(STATUS "  Headers:         ${INCLUDE_DIR}")
 message(STATUS "  Tests:           ${TEST_DIR}")
 message(STATUS "")
 message(STATUS "Build configuration:")
@@ -245,11 +229,10 @@ message(STATUS "  Build type:       ${CMAKE_BUILD_TYPE}")
 message(STATUS "  AddressSanitizer: ${ENABLE_ASAN}")
 message(STATUS "")
 message(STATUS "Libraries:")
-message(STATUS "  bocpd_scalar     - Optimized scalar (no SIMD)")
 message(STATUS "  bocpd_asm        - AVX2 intrinsics")
 message(STATUS "")
 message(STATUS "Test targets:")
-message(STATUS "  bocpd_bench      - Benchmark (scalar vs AVX2)")
+message(STATUS "  bocpd_bench      - Benchmark")
 message(STATUS "  test_bocpd_fast  - AVX2 tests")
 message(STATUS "")
 message(STATUS "Custom targets (make <target>):")

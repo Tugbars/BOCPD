@@ -10,8 +10,8 @@
  *
  * Build it like the tests, from the repository root:
  *
- *   gcc -std=c11 -O3 -march=native -mavx2 -mfma -I asm \
- *       docs/figures.c asm/bocpd_ultra_opt_asm.c -o figures -lm
+ *   gcc -std=c11 -O3 -march=native -mavx2 -mfma -I include \
+ *       docs/figures.c src/bocpd_ultra_opt_asm.c -o figures -lm
  *
  * MinGW also needs -Wa,-muse-unaligned-vector-move; see test/CMakeLists.txt.
  *
