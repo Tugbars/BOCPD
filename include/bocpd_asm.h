@@ -38,7 +38,7 @@
  *     int ret = bocpd_ultra_init(&detector,
  *                                100.0,   // Expected run length between changes
  *                                prior,
- *                                1024);   // Max run length to track
+ *                                1024);   // Run lengths to track one by one
  *     if (ret != 0) { handle_error(); }
  *
  *     // Process observations
@@ -124,7 +124,13 @@
  *     };
  *
  * MAX RUN LENGTH:
- * - Set to maximum expected segment length + safety margin
+ * - The number of run lengths that each get a hypothesis of their own
+ * - A run that lasts longer is still followed, as one hypothesis that keeps its
+ *   true length and statistics, so a long quiet stretch is not taken for a change
+ * - It is also how long a new run has to outweigh the old one. After that many
+ *   observations the two are merged and the less probable one is given up, so a
+ *   change too faint to show by then is missed. Allow several times the number
+ *   of observations the smallest change you care about needs
  * - Will be rounded up to a multiple of 8
  * - Memory usage: about 19 KB per detector per 256 max run length (11 KB in a pool)
  *
@@ -142,6 +148,8 @@
  *   Most likely current run length (Maximum A Posteriori estimate).
  *   - Sudden drop to 0 indicates detected changepoint
  *   - Gradual increase during stable periods
+ *   - Not limited by the max run length: a run that outlasts it goes on being
+ *     counted, so this can exceed `capacity`
  *
  * predictive (double):
  *   Probability density the detector gave the latest observation before seeing
@@ -153,6 +161,11 @@
  *   - out[0] = probability run length is 0 (changepoint at this observation)
  *   - out[k] = probability run length is k
  *   - Entries sum to 1
+ *   - There are never more than `capacity` entries. When all of them are in use,
+ *     the last, out[capacity - 1], is the probability of every run of
+ *     capacity - 1 observations or more. The probability of the most likely run
+ *     is therefore at index map_runlength, or at the last index if
+ *     map_runlength is beyond it
  *
  * RUN LENGTHS:
  *   Run length k means k observations in the current run. After the first
@@ -304,8 +317,9 @@ typedef struct bocpd_asm {
      * Configuration (set once at init, read-only thereafter)
      *------------------------------------------------------------------------*/
 
-    size_t capacity;       /**< Maximum run length (rounded up to a multiple of 8).
-                                Memory allocated for this many run lengths. */
+    size_t capacity;       /**< Run lengths tracked one by one: the max run length
+                                asked for, rounded up to a multiple of 8. Memory
+                                is allocated for this many. */
 
     double hazard;         /**< Hazard rate H = 1/λ. Probability of changepoint
                                 at each timestep. Typically 0.001 to 0.1. */
@@ -328,7 +342,8 @@ typedef struct bocpd_asm {
     size_t t;              /**< Current timestep (observation count). */
 
     size_t map_runlength;  /**< MAP (Maximum A Posteriori) run length.
-                                The most likely current run length. */
+                                The most likely current run length. Goes on
+                                counting past capacity for a run that outlasts it. */
 
     double p_changepoint;  /**< Changepoint probability: P(run length ≤ 4).
                                 High value (>0.5) indicates recent changepoint. */
@@ -361,6 +376,17 @@ typedef struct bocpd_asm {
     double ln_beta0;       /**< ln(prior.beta0), for each new hypothesis. */
 
     /*-------------------------------------------------------------------------
+     * Internal: the run that has outgrown the tables, if there is one. Its
+     * probability is in the last slot of `weight`. Its statistics are here,
+     * because its count is no longer its index.
+     *------------------------------------------------------------------------*/
+
+    size_t tail_count;     /**< Observations in that run. 0 when no run has more
+                                than the tables reach. */
+    double tail_mu;        /**< Its posterior mean. */
+    double tail_beta;      /**< Its posterior rate. */
+
+    /*-------------------------------------------------------------------------
      * Memory Management
      *------------------------------------------------------------------------*/
 
@@ -385,7 +411,7 @@ typedef struct bocpd_asm {
      * time in bocpd_ultra_opt_asm.c.
      *------------------------------------------------------------------------*/
 
-    uint8_t reserved_pad[48];
+    uint8_t reserved_pad[24];
 
 } bocpd_asm_t;
 
@@ -489,15 +515,17 @@ typedef struct bocpd_grid {
  * @param hazard_lambda  Expected run length between changepoints (λ > 0).
  *                       Hazard rate H = 1/λ.
  * @param prior          Prior distribution parameters
- * @param max_run_length Maximum run length to track (rounded up to a multiple
- *                       of 8)
+ * @param max_run_length Run lengths to track one by one (rounded up to a
+ *                       multiple of 8)
  *
  * @return 0 on success, -1 on failure: hazard_lambda, kappa0, alpha0 or beta0
  *         not positive, max_run_length below 16 or too large to size the
  *         arrays for, or allocation failure
  *
- * @note max_run_length should be larger than the longest expected segment.
- *       Memory usage scales linearly with max_run_length.
+ * @note A run longer than max_run_length is still followed, but a new run then
+ *       has only that many observations in which to outweigh it. See MAX RUN
+ *       LENGTH at the top of this file. Memory usage scales linearly with
+ *       max_run_length.
  */
 int bocpd_ultra_init(bocpd_asm_t *b, double hazard_lambda,
                      bocpd_prior_t prior, size_t max_run_length);
@@ -542,9 +570,13 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x);
 /**
  * @brief Copy the normalized run-length distribution.
  *
+ * When every run length is in use, the last entry stands for all runs of that
+ * length or more.
+ *
  * @param b        Pointer to detector
  * @param out      Receives P(run length = i) at out[i]
- * @param max_len  Number of entries out can hold. active_len is always enough.
+ * @param max_len  Number of entries out can hold. active_len is always enough,
+ *                 and active_len never exceeds capacity.
  *
  * @return Number of entries written, the smaller of max_len and active_len.
  *         0 if b or out is NULL.
@@ -592,7 +624,8 @@ static inline double bocpd_ultra_get_predictive(const bocpd_asm_t *b) {
  * @param n_detectors    Number of detectors to create
  * @param hazard_lambda  Expected run length (shared by all detectors)
  * @param prior          Prior parameters (shared by all detectors)
- * @param max_run_length Maximum run length (rounded up to a multiple of 8)
+ * @param max_run_length Run lengths to track one by one (rounded up to a
+ *                       multiple of 8)
  *
  * @return 0 on success, -1 on failure
  */
@@ -649,7 +682,8 @@ bocpd_asm_t *bocpd_pool_get(bocpd_pool_t *pool, size_t index);
  * @param hazard_lambda  Expected run length (shared by all detectors)
  * @param prior          Prior parameters. beta0 is the middle of the grid; the
  *                       other three are shared by all detectors
- * @param max_run_length Maximum run length (rounded up to a multiple of 8)
+ * @param max_run_length Run lengths to track one by one (rounded up to a
+ *                       multiple of 8)
  *
  * @return 0 on success, -1 on failure: anything bocpd_pool_init() rejects, a
  *         beta0_ratio that is not above 1, or a grid whose ends fall outside

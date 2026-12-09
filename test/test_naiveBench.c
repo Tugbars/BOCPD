@@ -142,7 +142,7 @@ static int bocpd_naive_init(bocpd_naive_t *b, double hazard_lambda,
     b->hazard = 1.0 / hazard_lambda;
     b->max_len = max_len;
     
-    /* r_new holds one run length more than max_len until the oldest is dropped */
+    /* r_new holds one run length more than max_len until the two oldest are merged */
     b->r = calloc(max_len, sizeof(double));
     b->r_new = calloc(max_len + 1, sizeof(double));
     b->log_pp = calloc(max_len, sizeof(double));
@@ -211,9 +211,20 @@ static void bocpd_naive_step(bocpd_naive_t *b, double x)
     }
     b->r_new[0] = r0_sum;
 
-    /* The run that would reach max_len is dropped, then negligible trailing ones */
-    size_t len = (n + 1 > b->max_len) ? b->max_len : n + 1;
+    /* A run of max_len observations has no slot of its own. It shares the last
+     * one with the run below it: the slot holds the probability of both, and the
+     * statistics of the more probable one. */
+    size_t len = n + 1;
+    int older_stays = 0;
 
+    if (len > b->max_len)
+    {
+        len = b->max_len;
+        older_stays = b->r_new[len] > b->r_new[len - 1];
+        b->r_new[len - 1] += b->r_new[len];
+    }
+
+    /* Negligible trailing run lengths are dropped */
     double sum = 0.0;
     for (size_t i = 0; i < len; i++)
         sum += b->r_new[i];
@@ -228,14 +239,17 @@ static void bocpd_naive_step(bocpd_naive_t *b, double x)
     for (size_t i = 0; i < len; i++)
         b->r[i] = b->r_new[i] / sum;
 
-    /* Run length i is run length i - 1 having absorbed x. Run length 0 is the
-     * prior: x was scored under the runs it ended, so the new run starts empty. */
+    /* Run length i is run length i - 1 having absorbed x. The exception is the
+     * last slot when the older of its two runs kept it: that run was there
+     * already. Run length 0 is the prior: x was scored under the runs it ended,
+     * so the new run starts empty. */
     for (size_t i = len - 1; i > 0; i--)
     {
-        double kappa_old = b->post_kappa[i - 1];
-        double mu_old = b->post_mu[i - 1];
-        double alpha_old = b->post_alpha[i - 1];
-        double beta_old = b->post_beta[i - 1];
+        size_t from = (older_stays && i == b->max_len - 1) ? i : i - 1;
+        double kappa_old = b->post_kappa[from];
+        double mu_old = b->post_mu[from];
+        double alpha_old = b->post_alpha[from];
+        double beta_old = b->post_beta[from];
 
         double kappa_new = kappa_old + 1.0;
         double mu_new = (kappa_old * mu_old + x) / kappa_new;
@@ -262,7 +276,10 @@ static void bocpd_naive_step(bocpd_naive_t *b, double x)
 
     b->active_len = len;
     b->t++;
-    b->map_runlength = max_idx;
+
+    /* kappa has grown by one for each observation in a run. That count is the
+     * slot's index, except for a run that has outgrown the last slot. */
+    b->map_runlength = (size_t)(b->post_kappa[max_idx] - b->kappa0 + 0.5);
 
     double p = 0.0;
     size_t lim = (b->active_len < 5) ? b->active_len : 5;
@@ -291,7 +308,7 @@ static int test_correctness(void)
     printf("\n");
     
     /* Long enough for the run after the changepoint to outgrow the capacity, so
-     * the comparison also covers run lengths ageing out. */
+     * the comparison also covers a run being followed past it. */
     const int N = 600;
     const int CHANGE_POINT = 100;
     const double MAX_P_DIFF = 1e-6;
@@ -322,7 +339,8 @@ static int test_correctness(void)
     double worst_p_diff = 0.0;
     double worst_l1 = 0.0;
     int map_mismatches = 0;
-    
+    size_t longest_run = 0;
+
     printf("  Running both implementations on same data...\n\n");
     printf("  %5s  %8s  %8s  %8s  %8s\n", "t", "Naive_RL", "Opt_RL", "Naive_P", "Opt_P");
     printf("  %5s  %8s  %8s  %8s  %8s\n", "-----", "--------", "--------", "--------", "--------");
@@ -348,12 +366,22 @@ static int test_correctness(void)
         if (p_diff > worst_p_diff)
             worst_p_diff = p_diff;
 
-        /* The MAP can legitimately differ on a near tie, so compare what it points at */
-        double at_opt_map = (optimized.map_runlength < naive.active_len)
-                                ? naive.r[optimized.map_runlength] : 0.0;
-        if (at_opt_map < naive.r[naive.map_runlength] - 1e-5)
+        /* The MAP can legitimately differ on a near tie, so compare what it points
+         * at. A run that has outgrown the capacity is reported by its length, and
+         * its probability is in the last slot. */
+        size_t opt_slot = (optimized.map_runlength < n_opt)
+                              ? optimized.map_runlength : n_opt - 1;
+        size_t naive_slot = (naive.map_runlength < naive.active_len)
+                                ? naive.map_runlength : naive.active_len - 1;
+        double at_opt_map = (opt_slot < naive.active_len) ? naive.r[opt_slot] : 0.0;
+
+        if (at_opt_map < naive.r[naive_slot] - 1e-5 ||
+            (opt_slot == naive_slot && optimized.map_runlength != naive.map_runlength))
             map_mismatches++;
-        
+
+        if (optimized.map_runlength > longest_run)
+            longest_run = optimized.map_runlength;
+
         if (t >= CHANGE_POINT - 3 && t <= CHANGE_POINT + 5)
         {
             printf("  %5d  %8zu  %8zu  %8.4f  %8.4f", 
@@ -381,11 +409,14 @@ static int test_correctness(void)
     printf("  Largest difference in P(changepoint):  %.2e  (limit %.0e)\n", worst_p_diff, MAX_P_DIFF);
     printf("  Largest L1 distance of distributions:  %.2e  (limit %.0e)\n", worst_l1, MAX_L1);
     printf("  Steps with a different MAP run length: %d\n", map_mismatches);
-    
+    printf("  Longest run reported:                  %zu  (capacity %zu)\n",
+           longest_run, optimized.capacity);
+
     int naive_ok = (naive_detect >= CHANGE_POINT - 5 && naive_detect <= CHANGE_POINT + 5);
     int opt_ok = (opt_detect >= CHANGE_POINT - 10 && opt_detect <= CHANGE_POINT + 10);
     int agree_ok = (worst_p_diff <= MAX_P_DIFF && worst_l1 <= MAX_L1 && map_mismatches == 0);
-    int pass = naive_ok && opt_ok && agree_ok;
+    int outgrown_ok = (longest_run > optimized.capacity);
+    int pass = naive_ok && opt_ok && agree_ok && outgrown_ok;
     
     printf("\n  Result: %s\n", pass ? "PASS - Both implementations agree and detect the changepoint"
                                    : "FAIL - Implementations disagree or detection is outside the expected range");
@@ -645,8 +676,7 @@ static void test_large_scale(void)
     /*
      * Whether each shift was found, replayed outside the timed region and judged
      * as test_bocpd_fast.c does: N_AFTER observations into the new run, the MAP
-     * run length should be about N_AFTER. map_runlength at the end of the series
-     * cannot be used, because by then a run can be longer than the capacity.
+     * run length should be about N_AFTER.
      */
     int changepoints_detected = 0;
 

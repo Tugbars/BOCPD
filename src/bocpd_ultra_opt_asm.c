@@ -126,6 +126,28 @@
  * with the units of the data, so comparing raw densities would make the number
  * of hypotheses kept depend on those units.
  *
+ * RUNS LONGER THAN THE CAPACITY
+ * -----------------------------
+ * The tables end at the capacity, and a run can outlast it. Dropping the run
+ * there would discard the true hypothesis on stationary data. What is left is
+ * runs that all started too late, the most likely of them keeps changing, and
+ * the detector reports changes that never happened.
+ *
+ * So one run is allowed to outgrow the tables. It keeps its own count, mean and
+ * β, and is scored from that count outside the vector loop, so its predictive
+ * is still exact. Its probability lives in the last slot, which then stands for
+ * every run of capacity - 1 observations or more.
+ *
+ * On each step the run that has just reached capacity - 1 observations arrives
+ * at that slot as well, and the two are merged: the probabilities add, and the
+ * statistics kept are those of the more probable one. An old run therefore
+ * stays until a newer one outweighs it, and then the newer one takes its place.
+ *
+ * What is given up is the less probable of the two, for good. A new run has
+ * capacity - 1 observations in which to outweigh the old one, and a change too
+ * faint to show in that many is absorbed. Up to that length nothing changes:
+ * every run still has a hypothesis of its own.
+ *
  * =============================================================================
  * VERSION HISTORY
  * =============================================================================
@@ -167,6 +189,12 @@
 
 #ifdef _WIN32
 #include <malloc.h>
+#endif
+
+#ifdef _MSC_VER
+#define NEVER_INLINE __declspec(noinline)
+#else
+#define NEVER_INLINE __attribute__((noinline))
 #endif
 
 /* Pool detectors rely on this to stay on separate cache lines; see the padding
@@ -335,6 +363,7 @@ static void start_fresh(bocpd_asm_t *b)
     b->mu[head] = b->prior.mu0;
     b->beta[head] = b->prior.beta0;
     b->ln_beta[head] = b->ln_beta0;
+    b->tail_count = 0;
 
     b->t = 0;
     b->map_runlength = 0;
@@ -512,6 +541,115 @@ static inline size_t find_value(const double *values, size_t n_padded, double va
 }
 
 /*=============================================================================
+ * THE RUN THAT HAS OUTGROWN THE TABLES
+ *
+ * At most one run has more observations than the tables reach. Its count is no
+ * longer its index, so it cannot go through the vector loop, and it is scored
+ * here from the count itself. This is one run per step however long it gets, so
+ * what matters is that the result stays exact as the count grows without limit.
+ *=============================================================================*/
+
+/** @brief ln(a) - ln(b) for positive a and b, absolute error about 4e-11. */
+static inline double ln_quotient(double a, double b)
+{
+    const __m256d ln = log_avx2(_mm256_set_pd(1.0, 1.0, b, a));
+    const __m128d low = _mm256_castpd256_pd128(ln);
+
+    return _mm_cvtsd_f64(_mm_sub_sd(low, _mm_unpackhi_pd(low, low)));
+}
+
+/**
+ * @brief ln((β + added) / β) for added ≥ 0, relative error about 5e-11.
+ *
+ * ln p multiplies this by α, which has no upper limit here. An absolute error
+ * would be magnified by as much, so the difference of two logs that serves the
+ * vector loop will not do: the error has to shrink with the result.
+ *
+ * ln(β_new / β) = 2·atanh(s) with s = added / (β + β_new), and forming s loses
+ * nothing however small `added` is. While β grows by less than a factor of √2,
+ * s stays within the range log_avx2() gives its own series, so the same six
+ * terms are enough. A larger step is an outlier for a run this long, the result
+ * is no longer small, and the difference of two logs is accurate again.
+ */
+static inline double ln_growth(double beta, double added)
+{
+    const double largest_s = 0.1715728752538099;  /* (√2 - 1) / (√2 + 1) */
+    const double beta_new = beta + added;
+    const double s = added / (beta + beta_new);
+
+    if (s <= largest_s)
+    {
+        const double s2 = s * s;
+        double p = 2.0 / 11.0;
+
+        p = p * s2 + 2.0 / 9.0;
+        p = p * s2 + 2.0 / 7.0;
+        p = p * s2 + 2.0 / 5.0;
+        p = p * s2 + 2.0 / 3.0;
+        p = p * s2 + 2.0;
+        return s * p;
+    }
+
+    return ln_quotient(beta_new, beta);
+}
+
+/**
+ * @brief Score x under the run that has outgrown the tables, and update it.
+ *
+ * The density is the one every other run gets,
+ *
+ *   ln p(x) = K(c) + α·(ln β - ln β_new) - ½·ln β_new
+ *
+ * with κ, α and K taken from the run's own count c, not from a table. For K it
+ * needs ln Γ(α+½) - ln Γ(α). Two calls to lgamma would be slow and, at large α,
+ * wrong in the digits that matter, because each result is huge and their
+ * difference is not. Its series in 1/α has neither problem:
+ *
+ *   ln Γ(α+½) - ln Γ(α) = ½·ln α - 1/(8α) + 1/(192α³) - 1/(640α⁵)
+ *                         + 17/(14336α⁷) - 31/(18432α⁹) + ...
+ *
+ * The capacity is at least 32, so α is above 16 here, and from 16 on these five
+ * terms are within 3e-16 of the exact value. The ½·ln α joins the other
+ * logarithms of K, which leaves a single quotient to take the log of.
+ *
+ * Not inlined, on purpose. Inlined, it changes the stack frame and the code of
+ * bocpd_ultra_step(), and a step on a stream that never gets here measured
+ * slower at some sizes.
+ *
+ * @return p(x | that run), within the limits of exp_avx2()
+ */
+static NEVER_INLINE double step_tail(bocpd_asm_t *b, double x)
+{
+    const double count = (double)b->tail_count;
+    const double kappa = b->prior.kappa0 + count;
+    const double alpha = b->prior.alpha0 + 0.5 * count;
+
+    const double z = x - b->tail_mu;
+    const double beta = b->tail_beta;
+    const double added = kappa / (2.0 * (kappa + 1.0)) * (z * z);
+    const double beta_new = beta + added;
+
+    b->tail_mu += z / (kappa + 1.0);
+    b->tail_beta = beta_new;
+
+    /* An observation too large to square has overflowed β, as it does in every
+     * other run. This run gets the least density there is, now and from here on. */
+    if (!is_finite(beta_new))
+        return 1e-300;
+
+    const double r = 1.0 / alpha;
+    const double r2 = r * r;
+    const double series = r * (-1.0 / 8.0 + r2 * (1.0 / 192.0 + r2 * (-1.0 / 640.0 +
+                          r2 * (17.0 / 14336.0 - r2 * (31.0 / 18432.0)))));
+
+    const double ln_p =
+        0.5 * ln_quotient(alpha * kappa / (2.0 * M_PI * (kappa + 1.0)), beta_new) +
+        series - alpha * ln_growth(beta, added);
+
+    return _mm_cvtsd_f64(_mm256_castpd256_pd128(exp_avx2(_mm256_set1_pd(ln_p))));
+}
+
+/*=============================================================================
  * PUBLIC API
  *=============================================================================*/
 
@@ -523,8 +661,8 @@ static inline size_t find_value(const double *values, size_t n_padded, double va
  * @param b              Pointer to detector struct (caller-allocated)
  * @param hazard_lambda  Expected run length between changepoints (λ > 0)
  * @param prior          Prior distribution parameters (μ₀, κ₀, α₀, β₀)
- * @param max_run_length Maximum run length to track (rounded up to a multiple
- *                       of 8)
+ * @param max_run_length Run lengths to track one by one (rounded up to a
+ *                       multiple of 8)
  *
  * @return 0 on success, -1 on failure (invalid params or allocation failure)
  */
@@ -593,7 +731,7 @@ void bocpd_ultra_reset(bocpd_asm_t *b)
  * just happened. It has to be a special case. Left to the arithmetic, a NaN with
  * its sign bit set (what x86 produces for 0.0 / 0.0) or two infinities in a row
  * give the runs that absorbed them a huge density instead of a tiny one, and
- * those runs outweigh every new one until they age out at capacity.
+ * those runs outweigh every new one from then on.
  *
  * A finite observation too large to square needs no special case. It overflows
  * β in every run, their densities fall below 1e-150, and the run started by that
@@ -635,6 +773,24 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
      * every sum: exp() is clamped, so the product is always a finite 0. */
     for (size_t i = n; i < n_padded; i++)
         weight[i] = 0.0;
+
+    /*
+     * A run that has outgrown the tables keeps its probability in the last slot
+     * and is scored on its own. With a zero weight, its slot is one more lane of
+     * padding to the loop below.
+     *
+     * It is scored before the loop, not after. Its arithmetic is one long chain
+     * that shares nothing with the loop, so the processor works through it while
+     * the loop runs. After the loop, the step would have to wait for it.
+     */
+    const size_t tail_count = b->tail_count;
+    double tail_joint = 0.0;
+
+    if (tail_count)
+    {
+        tail_joint = weight[cap - 1] * b->inv_total * step_tail(b, x);
+        weight[cap - 1] = 0.0;
+    }
 
     const __m256d x_vec = _mm256_set1_pd(x);
     const __m256d half = _mm256_set1_pd(0.5);
@@ -708,14 +864,21 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
         }
     }
 
-    const double total = sum_lanes(sum_acc);
+    const double total = sum_lanes(sum_acc) + tail_joint;
     const double changepoint = total * b->hazard;
     const double best_growth = max_lanes(best_acc);
+    const double tail_growth = tail_joint * b->one_minus_h;
 
-    /* weight[i] just grew to run length i + 1 */
-    size_t map = (best_growth > changepoint)
-                     ? find_value(weight, n_padded, best_growth) + 1
-                     : 0;
+    /* weight[i] just grew to run length i + 1. On stationary data the run past
+     * the tables outweighs all of them, and then there is nothing to search for:
+     * it is about to be at index cap. */
+    size_t map;
+    if (tail_growth > best_growth && tail_growth > changepoint)
+        map = cap;
+    else
+        map = (best_growth > changepoint)
+                  ? find_value(weight, n_padded, best_growth) + 1
+                  : 0;
 
     /* Make room for the new hypothesis, which goes just below the head */
     size_t new_head;
@@ -745,29 +908,64 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
     double *const w = b->weight + new_head;
     w[0] = changepoint;
 
-    /*
-     * `kept` tracks the sum of what survives, so the probabilities still add to
-     * 1 after anything is dropped. total includes the run reaching capacity,
-     * which can hold most of the mass on stationary data. kept cannot cancel
-     * away, since it always contains the changepoint term, hazard × total.
-     */
     size_t new_len = n + 1;
-    double kept = total;
+    size_t new_tail = 0;
 
     if (new_len > cap)
     {
+        /*
+         * The run now at index cap has more observations than the tables reach:
+         * it is the one that had already outgrown them, or else the one that
+         * reached the last slot a step ago. It shares that slot with the run
+         * below it. The slot holds the probability of both, and the statistics
+         * of the more probable one.
+         */
+        if (tail_count)
+            w[cap] = tail_growth;
+
+        if (w[cap] > w[cap - 1])
+        {
+            if (tail_count)
+            {
+                new_tail = tail_count + 1;
+            }
+            else
+            {
+                /* It leaves the arrays here: its count is no longer its index */
+                new_tail = cap;
+                b->tail_mu = b->mu[new_head + cap];
+                b->tail_beta = b->beta[new_head + cap];
+            }
+        }
+
+        w[cap - 1] += w[cap];
         new_len = cap;
-        kept -= w[cap];
+
+        /* The slot can now be the most likely where neither run was before */
+        if (map >= cap - 1 || w[cap - 1] > (map == 0 ? changepoint : best_growth))
+            map = cap - 1;
     }
 
+    /*
+     * `kept` tracks the sum of what survives, so the probabilities still add to
+     * 1 after anything is dropped. It cannot cancel away, since it always
+     * contains the changepoint term, hazard × total.
+     */
+    double kept = total;
     const double cutoff = b->trunc_thresh * kept;
+
     while (new_len > 1 && w[new_len - 1] < cutoff)
     {
         new_len--;
         kept -= w[new_len];
     }
 
-    /* The most likely run can be the one that just aged out at capacity */
+    /* A run past the tables lives in the last slot and goes when that does */
+    if (new_len < cap)
+        new_tail = 0;
+
+    /* Truncation reaches the most likely run only when more than a million run
+     * lengths share the probability, each with less than the cutoff */
     if (map >= new_len)
     {
         map = 0;
@@ -784,9 +982,12 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
 
     b->active_len = new_len;
     b->inv_total = inv_kept;
+    b->tail_count = new_tail;
     b->t++;
     b->p_changepoint = short_mass * inv_kept;
-    b->map_runlength = map;
+
+    /* A run past the tables is reported by its length, which is not its slot */
+    b->map_runlength = (new_tail && map == cap - 1) ? new_tail : map;
     b->predictive = total;
 }
 
@@ -794,7 +995,8 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
  * @brief Copy the normalized run-length distribution.
  *
  * Weights are stored unnormalized, offset by the head, so this is the only
- * correct way to read them.
+ * correct way to read them. When every run length is in use, the last entry
+ * stands for all runs of that length or more.
  *
  * @param b        Pointer to detector
  * @param out      Receives P(run length = i) at out[i]
@@ -851,8 +1053,8 @@ size_t bocpd_ultra_get_posterior(const bocpd_asm_t *b, double *out, size_t max_l
  * @param n_detectors    Number of detectors to create
  * @param hazard_lambda  Expected run length between changepoints (shared by all)
  * @param prior          Prior distribution parameters (shared by all)
- * @param max_run_length Maximum run length to track (rounded up to a multiple
- *                       of 8)
+ * @param max_run_length Run lengths to track one by one (rounded up to a
+ *                       multiple of 8)
  *
  * @return 0 on success, -1 on failure
  */
@@ -999,8 +1201,8 @@ static size_t middle_of(size_t n_detectors)
  * @param beta0_ratio    Factor between neighbouring values of beta0 (above 1)
  * @param hazard_lambda  Expected run length between changepoints (shared by all)
  * @param prior          Prior parameters; beta0 is the middle of the grid
- * @param max_run_length Maximum run length to track (rounded up to a multiple
- *                       of 8)
+ * @param max_run_length Run lengths to track one by one (rounded up to a
+ *                       multiple of 8)
  *
  * @return 0 on success, -1 on failure
  */

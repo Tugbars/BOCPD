@@ -256,10 +256,83 @@ static int test_stationary_data(void)
 }
 
 /*
+ * A run that outlasts the capacity is still one run. The detector once dropped
+ * it at the capacity. Only runs that had started later were left, the most
+ * likely of them kept changing, and on data that never changed the reported run
+ * length fell again and again.
+ *
+ * Followed past the capacity, the run from the first observation is reported at
+ * its full length, the change after it is still found, and the run that the
+ * change starts is counted past the capacity in its turn.
+ */
+static int test_run_longer_than_capacity(void)
+{
+    printf("=== Test: Run Longer Than The Capacity ===\n");
+
+    enum { MAX_RUN = 64, N_SEEDS = 20, N_BEFORE = 2000, N_AFTER = 400, N_SETTLED = 200 };
+    const bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+    long steps = 0;
+    long whole_run = 0;
+    int counted_on = 0;
+
+    for (int seed = 0; seed < N_SEEDS; seed++)
+    {
+        bocpd_asm_t cpd;
+
+        if (bocpd_ultra_init(&cpd, 250.0, prior, MAX_RUN) != 0)
+        {
+            printf("FAIL: Could not initialize BOCPD\n\n");
+            return -1;
+        }
+
+        srand(3000 + seed);
+        randn_reset();
+
+        for (int t = 0; t < N_BEFORE; t++)
+        {
+            bocpd_ultra_step(&cpd, randn(0.0, 1.0));
+
+            if (t >= N_SETTLED)
+            {
+                steps++;
+                whole_run += cpd.map_runlength + 3 >= cpd.t;
+            }
+        }
+
+        for (int t = 0; t < N_AFTER; t++)
+            bocpd_ultra_step(&cpd, randn(4.0, 1.0));
+
+        long error = (long)cpd.map_runlength - N_AFTER;
+        counted_on += error >= -3 && error <= 3;
+
+        bocpd_ultra_free(&cpd);
+    }
+
+    double share = 100.0 * (double)whole_run / (double)steps;
+
+    printf("Before the change, %.1f%% of steps reported the whole run\n", share);
+    printf("After it, %d/%d runs were counted to within 3 of their %d observations\n",
+           counted_on, N_SEEDS, N_AFTER);
+
+    if (share < 90.0 || counted_on < N_SEEDS * 9 / 10)
+    {
+        printf("FAIL: a run was not followed past the capacity\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+/*
  * Exact reference: the textbook Student-t through libm. It shares nothing with
  * the library's single-pass identity, tables or fast log and exp, so an error in
  * any of those cannot cancel out. It does share the truncation and capacity
  * rules, because those decide which distribution is being computed.
+ *
+ * Every run carries its own kappa and alpha here, so a run that outgrows the
+ * capacity needs nothing special: it stays in the last slot and goes on being
+ * updated like any other.
  */
 #define REF_CAPACITY 256
 
@@ -276,6 +349,7 @@ typedef struct
     double kappa[REF_CAPACITY + 1];
     double alpha[REF_CAPACITY + 1];
     double beta[REF_CAPACITY + 1];
+    size_t count[REF_CAPACITY + 1];  /* observations in each run */
     double p_changepoint;
     double ln_predictive;
 } reference_t;
@@ -328,7 +402,19 @@ static void reference_step(reference_t *ref, double x)
      * out leaves the density of x under all of them together */
     ref->ln_predictive = highest + log(changepoint / ref->hazard);
 
-    size_t len = n + 1 > ref->capacity ? ref->capacity : n + 1;
+    /* A run with as many observations as the capacity has no slot of its own.
+     * It shares the last one with the run below it: the slot holds the
+     * probability of both, and the statistics of the more probable one. */
+    size_t len = n + 1;
+    int older_stays = 0;
+
+    if (len > ref->capacity)
+    {
+        len = ref->capacity;
+        older_stays = ref->next[len] > ref->next[len - 1];
+        ref->next[len - 1] += ref->next[len];
+    }
+
     double sum = 0.0;
     for (size_t i = 0; i < len; i++)
         sum += ref->next[i];
@@ -350,14 +436,18 @@ static void reference_step(reference_t *ref, double x)
 
     for (size_t i = len - 1; i >= 1; i--)
     {
-        double k = ref->kappa[i - 1];
-        double mu_old = ref->mu[i - 1];
+        /* Run i is run i - 1 having absorbed x. The exception is the last slot
+         * when the older of its two runs kept it: that run was there already. */
+        size_t from = (older_stays && i == ref->capacity - 1) ? i : i - 1;
+        double k = ref->kappa[from];
+        double mu_old = ref->mu[from];
         double mu_new = (k * mu_old + x) / (k + 1.0);
 
-        ref->beta[i] = ref->beta[i - 1] + 0.5 * (x - mu_old) * (x - mu_new);
+        ref->beta[i] = ref->beta[from] + 0.5 * (x - mu_old) * (x - mu_new);
         ref->mu[i] = mu_new;
         ref->kappa[i] = k + 1.0;
-        ref->alpha[i] = ref->alpha[i - 1] + 0.5;
+        ref->alpha[i] = ref->alpha[from] + 0.5;
+        ref->count[i] = ref->count[from] + 1;
     }
 
     ref->mu[0] = ref->prior.mu0;
@@ -374,16 +464,19 @@ typedef struct
     double lambda;
     double data_scale;
     int shift_every;
+    double shift;
     int outlier_every;
     bocpd_prior_t prior;
+    int outgrows;  /* a run must get reported as longer than the capacity */
 } reference_case_t;
 
 /*
  * Returns the largest L1 distance from the reference, or -1 on a hard failure.
- * worst_density receives the largest error in the log of `predictive`.
+ * worst_density receives the largest error in the log of `predictive`, and
+ * longest_run is raised to the longest run length the library reported.
  */
 static double compare_with_reference(const reference_case_t *c, unsigned seed,
-                                     double *worst_density)
+                                     double *worst_density, size_t *longest_run)
 {
     static reference_t ref;
     static double posterior[REF_CAPACITY + 1];
@@ -402,7 +495,7 @@ static double compare_with_reference(const reference_case_t *c, unsigned seed,
     for (int t = 0; t < 3000; t++)
     {
         if (c->shift_every && t > 0 && t % c->shift_every == 0)
-            level = level == 0.0 ? 5.0 : 0.0;
+            level = level == 0.0 ? c->shift : 0.0;
 
         double x = randn(level, 1.0) * c->data_scale;
         if (c->outlier_every && t % c->outlier_every == c->outlier_every - 1)
@@ -414,33 +507,55 @@ static double compare_with_reference(const reference_case_t *c, unsigned seed,
         size_t n = bocpd_ultra_get_posterior(&cpd, posterior, REF_CAPACITY + 1);
         size_t longest = n > ref.n ? n : ref.n;
         double l1 = 0.0;
+        double sum = 0.0;
 
         for (size_t i = 0; i < longest; i++)
             l1 += fabs((i < n ? posterior[i] : 0.0) - (i < ref.n ? ref.r[i] : 0.0));
 
+        for (size_t i = 0; i < n; i++)
+            sum += posterior[i];
+
         if (l1 > worst)
             worst = l1;
+
+        /* Whatever is dropped or merged, what is left has to add up to 1. This
+         * is far tighter than the comparison above, and it is what notices a run
+         * that was dropped from the distribution but is still being scored. */
+        if (fabs(sum - 1.0) > 1e-12)
+        {
+            printf("  %s: probabilities add up to 1 %+.3e at t=%d\n", c->name, sum - 1.0, t);
+            bocpd_ultra_free(&cpd);
+            return -1.0;
+        }
 
         double density_error = fabs(log(cpd.predictive) - ref.ln_predictive);
         if (density_error > *worst_density)
             *worst_density = density_error;
 
-        /* MAP can legitimately differ on a near tie, so compare what it points at */
-        double reported = cpd.map_runlength < ref.n ? ref.r[cpd.map_runlength] : 0.0;
+        /* MAP can legitimately differ on a near tie, so compare what it points
+         * at. A run that has outgrown the capacity is reported by its length,
+         * and its probability is in the last slot. */
+        size_t slot = cpd.map_runlength < n ? cpd.map_runlength : n - 1;
+        double reported = slot < ref.n ? ref.r[slot] : 0.0;
+        size_t length = slot < ref.n ? ref.count[slot] : cpd.map_runlength;
         double highest = 0.0;
         for (size_t i = 0; i < ref.n; i++)
             if (ref.r[i] > highest)
                 highest = ref.r[i];
 
         if (fabs(cpd.p_changepoint - ref.p_changepoint) > 1e-6 ||
-            reported < highest - 1e-5)
+            reported < highest - 1e-5 || cpd.map_runlength != length)
         {
-            printf("  %s: diverged at t=%d: p %.9f vs %.9f, MAP %zu holds %.9f of %.9f\n",
+            printf("  %s: diverged at t=%d: p %.9f vs %.9f, MAP %zu holds %.9f of %.9f "
+                   "and is %zu long\n",
                    c->name, t, cpd.p_changepoint, ref.p_changepoint,
-                   cpd.map_runlength, reported, highest);
+                   cpd.map_runlength, reported, highest, length);
             bocpd_ultra_free(&cpd);
             return -1.0;
         }
+
+        if (cpd.map_runlength > *longest_run)
+            *longest_run = cpd.map_runlength;
     }
 
     bocpd_ultra_free(&cpd);
@@ -449,11 +564,22 @@ static double compare_with_reference(const reference_case_t *c, unsigned seed,
 
 /*
  * Capacity 32 runs through every path that bookkeeping can break: stationary data
- * reaches capacity at once and stays there, hypotheses age out on every step, and
- * the state arrays are copied back up every 32 steps.
+ * reaches capacity at once and stays there, a run is merged into the last slot on
+ * every step, and the state arrays are copied back up every 32 steps.
  *
  * Capacities 40 and 104 are not powers of two, and each holds more run lengths
  * than the head has room to move through, so the copy back up overlaps itself.
+ *
+ * The cases marked as outgrowing follow a run past the capacity. On stationary
+ * data it is one run from the start. A shift of 5 ends it at once, and the next
+ * run outgrows the capacity in its turn. A shift of 1 is weak enough for the old
+ * run and the new one to meet in the last slot while both still count, and the
+ * outliers end a long run in a single step.
+ *
+ * With a change expected every 8 observations, no run holds much probability.
+ * The most likely run length keeps moving between 0, a recent run and the run
+ * past the capacity, which is often second to a changepoint and ahead of every
+ * other run. No other case gets into that state.
  */
 static int test_matches_exact_reference(void)
 {
@@ -465,14 +591,18 @@ static int test_matches_exact_reference(void)
     const bocpd_prior_t wide = {0.0, 1.0, 1.0, 1e12};
     const bocpd_prior_t uneven = {-1.0, 5.0, 0.6, 3.0};
     const reference_case_t cases[] = {
-        {"stationary at capacity", 32, 100.0, 1.0, 0, 0, unit},
-        {"capacity 40, stationary", 40, 100.0, 1.0, 0, 0, unit},
-        {"capacity 104, shifts", 100, 100.0, 1.0, 100, 0, unit},
-        {"stationary, long runs", 256, 250.0, 1.0, 0, 0, unit},
-        {"mean shifts", 256, 100.0, 1.0, 100, 0, unit},
-        {"50 sigma outliers", 64, 100.0, 1.0, 0, 97, unit},
-        {"data scale 1e6", 256, 100.0, 1e6, 100, 0, wide},
-        {"uneven prior", 128, 50.0, 1.0, 100, 0, uneven},
+        {"stationary at capacity", 32, 100.0, 1.0, 0, 5.0, 0, unit, 1},
+        {"capacity 40, stationary", 40, 100.0, 1.0, 0, 5.0, 0, unit, 1},
+        {"capacity 32, shifts", 32, 100.0, 1.0, 100, 5.0, 0, unit, 1},
+        {"capacity 32, 1 sd shifts", 32, 100.0, 1.0, 150, 1.0, 0, unit, 1},
+        {"capacity 32, hazard 1/8", 32, 8.0, 1.0, 0, 5.0, 0, unit, 1},
+        {"capacity 104, shifts", 100, 100.0, 1.0, 100, 5.0, 0, unit, 0},
+        {"stationary, long runs", 256, 250.0, 1.0, 0, 5.0, 0, unit, 1},
+        {"mean shifts", 256, 100.0, 1.0, 100, 5.0, 0, unit, 0},
+        {"50 sigma outliers", 64, 100.0, 1.0, 0, 5.0, 97, unit, 1},
+        {"data scale 1e6", 256, 100.0, 1e6, 100, 5.0, 0, wide, 0},
+        {"uneven prior", 128, 50.0, 1.0, 100, 5.0, 0, uneven, 0},
+        {"uneven prior, outgrown", 48, 50.0, 1.0, 400, 1.5, 0, uneven, 1},
     };
     const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
     int failed = 0;
@@ -481,10 +611,12 @@ static int test_matches_exact_reference(void)
     {
         double worst = 0.0;
         double worst_density = 0.0;
+        size_t longest_run = 0;
 
         for (unsigned seed = 1; seed <= 3; seed++)
         {
-            double l1 = compare_with_reference(&cases[c], 7000 + seed, &worst_density);
+            double l1 = compare_with_reference(&cases[c], 7000 + seed, &worst_density,
+                                               &longest_run);
             if (l1 < 0.0)
             {
                 failed = 1;
@@ -495,10 +627,17 @@ static int test_matches_exact_reference(void)
                 worst = l1;
         }
 
-        printf("  %-24s worst L1 %.2e, log density off by %.2e\n", cases[c].name,
-               worst, worst_density);
+        printf("  %-24s worst L1 %.2e, log density off by %.2e, longest run %zu\n",
+               cases[c].name, worst, worst_density, longest_run);
         if (worst > max_l1 || worst_density > max_density_error)
             failed = 1;
+
+        /* Rounded up, as the library rounds the capacity it is asked for */
+        if (cases[c].outgrows && longest_run <= ((cases[c].max_run + 7) & ~(size_t)7))
+        {
+            printf("  %s: no run was followed past the capacity\n", cases[c].name);
+            failed = 1;
+        }
     }
 
     if (failed)
@@ -536,6 +675,8 @@ static int test_posterior_accessor(void)
     srand(31337);
     randn_reset();
 
+    int past_capacity = 0;
+
     for (int t = 0; ok && t < 1000; t++)
     {
         bocpd_ultra_step(&cpd, randn(t < 500 ? 0.0 : 4.0, 1.0));
@@ -552,8 +693,13 @@ static int test_posterior_accessor(void)
                 map = i;
         }
 
-        ok = ok && n == cpd.active_len && fabs(sum - 1.0) < 1e-12 &&
-             map == cpd.map_runlength;
+        /* A run that has outgrown the capacity is reported by its length, and
+         * its probability is the last entry */
+        size_t reported = cpd.map_runlength < n ? cpd.map_runlength : n - 1;
+
+        past_capacity += cpd.map_runlength >= n;
+        ok = ok && n == cpd.active_len && n <= cpd.capacity &&
+             fabs(sum - 1.0) < 1e-12 && map == reported;
 
         /* A short buffer gets the same values, just fewer of them */
         size_t short_len = n / 2;
@@ -562,6 +708,9 @@ static int test_posterior_accessor(void)
     }
 
     bocpd_ultra_free(&cpd);
+
+    /* Both halves of the series are longer than the capacity */
+    ok = ok && past_capacity > 0;
 
     if (!ok)
     {
@@ -651,13 +800,18 @@ static int test_pool_and_reset_match_fresh(void)
  * The NAN macro has its sign bit clear, but the NaN x86 arithmetic produces, for
  * 0.0 / 0.0 say, has it set, and the two do not behave alike in bit tricks. Two
  * bad values in a row matter as well: the second meets state the first left.
+ *
+ * Each case runs twice. With room to spare, every run is in the vector loop when
+ * the bad value arrives. With a capacity of 64, the run has outgrown it by then
+ * and is the one handled on its own.
  */
 static int test_non_finite_input(void)
 {
     printf("=== Test: Non-Finite Input ===\n");
 
-    enum { MAX_RUN = 1024, N_BEFORE = 300, N_AFTER = 30 };
+    enum { MAX_RUN = 1024, SMALL_RUN = 64, N_BEFORE = 300, N_AFTER = 30 };
     static double posterior[MAX_RUN];
+    const size_t max_runs[] = {MAX_RUN, SMALL_RUN};
     const double negative_nan = copysign(NAN, -1.0);
     const struct { int count; double values[2]; } cases[] = {
         {1, {NAN, 0.0}},
@@ -675,11 +829,14 @@ static int test_non_finite_input(void)
     const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
     bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
 
-    for (size_t c = 0; c < n_cases; c++)
+    for (size_t c = 0; c < 2 * n_cases; c++)
     {
+        const size_t max_run = max_runs[c / n_cases];
+        const int n_bad = cases[c % n_cases].count;
+        const double *bad = cases[c % n_cases].values;
         bocpd_asm_t cpd;
 
-        if (bocpd_ultra_init(&cpd, 250.0, prior, MAX_RUN) != 0)
+        if (bocpd_ultra_init(&cpd, 250.0, prior, max_run) != 0)
         {
             printf("FAIL: Could not initialize BOCPD\n\n");
             return -1;
@@ -688,12 +845,12 @@ static int test_non_finite_input(void)
         srand(555);
         randn_reset();
 
-        const int n_bad = cases[c].count;
+        size_t longest_before = 0;
         int ok = 1;
         for (int t = 0; ok && t < N_BEFORE + n_bad + N_AFTER; t++)
         {
             int is_bad = t >= N_BEFORE && t < N_BEFORE + n_bad;
-            double x = is_bad ? cases[c].values[t - N_BEFORE] : randn(0.0, 1.0);
+            double x = is_bad ? bad[t - N_BEFORE] : randn(0.0, 1.0);
 
             bocpd_ultra_step(&cpd, x);
 
@@ -703,21 +860,29 @@ static int test_non_finite_input(void)
                 sum += posterior[i];
 
             ok = cpd.p_changepoint >= 0.0 && cpd.p_changepoint <= 1.0 + 1e-12 &&
-                 fabs(sum - 1.0) < 1e-9 && cpd.t == (size_t)t + 1;
+                 fabs(sum - 1.0) < 1e-9 && cpd.t == (size_t)t + 1 &&
+                 cpd.predictive > 0.0 && isfinite(cpd.predictive);
 
             if (!isfinite(x))
                 ok = ok && cpd.active_len == 1 && cpd.map_runlength == 0 &&
                      cpd.p_changepoint == 1.0 && cpd.predictive == 1.0;
+
+            if (t < N_BEFORE && cpd.map_runlength > longest_before)
+                longest_before = cpd.map_runlength;
         }
 
         size_t map = bocpd_ultra_get_map(&cpd);
         bocpd_ultra_free(&cpd);
 
+        /* The small capacity is there to have a run outgrow it first */
+        if (max_run == SMALL_RUN)
+            ok = ok && longest_before > SMALL_RUN;
+
         if (!ok || map < N_AFTER - 3 || map > N_AFTER + 3)
         {
-            printf("FAIL: %d bad value(s) starting with %g left outputs valid=%d, "
-                   "MAP %zu, expected about %d\n\n",
-                   n_bad, cases[c].values[0], ok, map, N_AFTER);
+            printf("FAIL: capacity %zu, %d bad value(s) starting with %g left outputs "
+                   "valid=%d, MAP %zu, expected about %d\n\n",
+                   max_run, n_bad, bad[0], ok, map, N_AFTER);
             return -1;
         }
     }
@@ -1495,6 +1660,7 @@ int main(void)
     failures += (test_mean_shift() != 0);
     failures += (test_run_length_after_shift() != 0);
     failures += (test_stationary_data() != 0);
+    failures += (test_run_longer_than_capacity() != 0);
     failures += (test_matches_exact_reference() != 0);
     failures += (test_posterior_accessor() != 0);
     failures += (test_pool_and_reset_match_fresh() != 0);

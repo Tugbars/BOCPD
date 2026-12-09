@@ -20,7 +20,7 @@ The method is simple and costly. It carries one hypothesis for every run length 
 
 This repository exists to make that cheap enough to run on thousands of fast streams at once, such as one detector per traded instrument, while still computing the whole distribution:
 
-- **The whole distribution is kept.** Every run length up to the maximum you choose is tracked, in double precision. Nothing is pruned down to the few best candidates. The only run lengths dropped are the longest ones, once their probability falls below one in a million.
+- **The whole distribution is kept.** Every run length up to the maximum you choose is tracked, in double precision. Nothing is pruned down to the few best candidates. The only run lengths dropped are the longest ones, once their probability falls below one in a million. A run that outlasts the maximum is carried on as a single hypothesis, so a long quiet stretch is not taken for a change.
 - **About 1 ns per run length.** A step that tracks 256 run lengths takes 0.29 µs on one core of a desktop processor.
 - **Many detectors at once.** A pool puts thousands of detectors in one allocation and lets them share their lookup tables.
 
@@ -113,8 +113,8 @@ int watch(const double *data, size_t n)
     bocpd_prior_t prior = {.mu0 = 0.0, .kappa0 = 1.0, .alpha0 = 1.0, .beta0 = 1.0};
     bocpd_asm_t detector;
 
-    /* A change is expected every 250 observations or so, and no run is
-     * expected to last longer than 1,024 */
+    /* A change is expected every 250 observations or so. Each run length up
+     * to 1,024 gets a hypothesis of its own */
     if (bocpd_ultra_init(&detector, 250.0, prior, 1024) != 0)
         return -1;
 
@@ -156,16 +156,16 @@ After each step the detector holds:
 
 | Output | Meaning |
 | --- | --- |
-| `map_runlength` | The most likely number of observations in the current run. `t - map_runlength` is the index of its first observation. |
+| `map_runlength` | The most likely number of observations in the current run. `t - map_runlength` is the index of its first observation. It is not limited by `max_run_length`. |
 | `p_changepoint` | The probability that the run is at most four observations long. It reports abrupt changes only. |
-| `bocpd_ultra_get_posterior()` | The whole distribution: the probability of each run length. |
+| `bocpd_ultra_get_posterior()` | The whole distribution: the probability of each run length. It has at most `max_run_length` entries, and when all are in use the last one covers every longer run. |
 | `predictive` | The probability density the detector gave the latest observation before seeing it. A grid uses it to score its detectors. |
 
 The three arguments that matter:
 
 - **`hazard_lambda`** is how many observations you expect between changes. Smaller values make the detector quicker to declare one, and more prone to false alarms.
 - **`prior`** is what a run looks like before it has any data. `mu0` is its expected mean and `kappa0` is how many observations that guess is worth. `beta0 / alpha0` is roughly its expected variance, so scale `beta0` to your data. It is the value that matters most: far too large and the detector can miss every change, far too small and it sees them late.
-- **`max_run_length`** is the longest run the detector can track, rounded up to a multiple of 8. Each run length takes 72 bytes, or 40 in a pool. Set it well above the longest run you expect. When a run outgrows it, the hypothesis that gets dropped is the true one, and `map_runlength` falls as though something had changed.
+- **`max_run_length`** is how many run lengths get a hypothesis of their own, rounded up to a multiple of 8. Each takes 72 bytes, or 40 in a pool. A run that lasts longer is still followed, as a single hypothesis that keeps its true length and statistics, and `map_runlength` goes on counting past the limit. What the limit sets is how long a new run has to prove itself. After `max_run_length` observations it is merged with the old run, and only the more probable of the two is kept. A change that is plain within that many observations is found at any setting. One too faint to show by then is missed, so allow several times the number of observations the smallest change you care about needs. The accuracy table gives 16 for a shift of one standard deviation, and 34 nine times in ten.
 
 A NaN or an infinity restarts the detector, so filter out missing values first unless a gap should count as a change.
 
@@ -217,6 +217,7 @@ ctest --test-dir build -C Release
 - The interleaved-layout macros (`BOCPD_IBLK_*`, `BOCPD_CUR_BUF`) are gone.
 - Run length k now means exactly k observations, so `map_runlength` reads one higher than before on a run from the start.
 - `active_len` is 1 before the first observation, not 0.
+- A run longer than `max_run_length` is no longer dropped. `map_runlength` goes on counting, so it can exceed `max_run_length`. Do not use it as an index without checking it against the number of entries `bocpd_ultra_get_posterior()` returned.
 - `bocpd_ultra_init()` and `bocpd_pool_init()` reject a non-positive `kappa0`, `alpha0` or `beta0`.
 - The library needs libm.
 
