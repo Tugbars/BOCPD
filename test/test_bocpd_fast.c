@@ -650,6 +650,96 @@ static int test_matches_exact_reference(void)
     return 0;
 }
 
+/*
+ * The run past the capacity is scored by arithmetic of its own, and that has to
+ * stay exact where the vector loop's would not: at an alpha in the millions, and
+ * for a step of any size. A change is made all but impossible here, so that run
+ * holds the whole distribution and `predictive` is its density.
+ *
+ * Alpha in the millions. A run that long would take too long to feed in, so the
+ * prior carries its weight: over twenty million observations. Beta starts 300
+ * short of 2^23 x sqrt(2) and passes it a few hundred observations in. The
+ * library's fast log splits its argument at a power of two times sqrt(2), where
+ * its error changes sign. Taking the growth of beta as the difference of two
+ * such logs is therefore at its worst as beta crosses, and alpha multiplies the
+ * error by twelve million.
+ *
+ * A large step. With an ordinary prior and 40 observations in the run, one that
+ * lies 8 standard deviations out more than doubles beta. Its growth is then
+ * computed another way, and the run is still the whole distribution afterwards.
+ *
+ * Only steps on which that run is reported are compared. Before the capacity is
+ * reached the run is in the vector loop, which is not what is under test.
+ */
+static int test_long_run_stays_exact(void)
+{
+    printf("=== Test: Long Run Stays Exact ===\n");
+
+    enum { MAX_RUN = 32, N_OBS = 1500, STEP_AT = 40 };
+    const double max_error = 1e-6;
+    const double near_split = 8388608.0 * 1.4142135623730951 - 300.0;
+    const struct { const char *name; bocpd_prior_t prior; int step_at; } cases[] = {
+        {"alpha near 12 million", {0.0, 2.0 * near_split, near_split, near_split}, -1},
+        {"observation 8 sd out", {0.0, 1.0, 1.0, 1.0}, STEP_AT},
+    };
+    const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
+    static reference_t ref;
+    int failed = 0;
+
+    for (size_t c = 0; c < n_cases; c++)
+    {
+        bocpd_asm_t cpd;
+
+        if (bocpd_ultra_init(&cpd, 1e12, cases[c].prior, MAX_RUN) != 0)
+        {
+            printf("FAIL: Could not initialize BOCPD\n\n");
+            return -1;
+        }
+
+        reference_init(&ref, 1e12, cases[c].prior, cpd.capacity);
+        srand(4000 + (unsigned)c);
+        randn_reset();
+
+        double worst = 0.0;
+        int compared = 0;
+        int compared_step = cases[c].step_at < 0;
+
+        for (int t = 0; t < N_OBS; t++)
+        {
+            double x = t == cases[c].step_at ? 8.0 : randn(0.0, 1.0);
+
+            bocpd_ultra_step(&cpd, x);
+            reference_step(&ref, x);
+
+            if (cpd.map_runlength < cpd.capacity)
+                continue;
+
+            double error = fabs(log(cpd.predictive) - ref.ln_predictive);
+            if (error > worst)
+                worst = error;
+
+            compared++;
+            compared_step = compared_step || t == cases[c].step_at;
+        }
+
+        bocpd_ultra_free(&cpd);
+
+        printf("  %-22s log density off by %.2e over %d steps\n", cases[c].name, worst,
+               compared);
+        if (worst > max_error || compared < N_OBS / 2 || !compared_step)
+            failed = 1;
+    }
+
+    if (failed)
+    {
+        printf("FAIL: the run past the capacity is not scored exactly\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
 static int test_posterior_accessor(void)
 {
     printf("=== Test: Posterior Accessor ===\n");
@@ -1662,6 +1752,7 @@ int main(void)
     failures += (test_stationary_data() != 0);
     failures += (test_run_longer_than_capacity() != 0);
     failures += (test_matches_exact_reference() != 0);
+    failures += (test_long_run_stays_exact() != 0);
     failures += (test_posterior_accessor() != 0);
     failures += (test_pool_and_reset_match_fresh() != 0);
     failures += (test_non_finite_input() != 0);
