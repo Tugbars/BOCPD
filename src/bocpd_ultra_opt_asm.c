@@ -133,20 +133,29 @@
  * runs that all started too late, the most likely of them keeps changing, and
  * the detector reports changes that never happened.
  *
- * So one run is allowed to outgrow the tables. It keeps its own count, mean and
- * β, and is scored from that count outside the vector loop, so its predictive
- * is still exact. Its probability lives in the last slot, which then stands for
- * every run of capacity - 1 observations or more.
+ * So the last slot stands for every run of capacity - 1 observations or more,
+ * and two such runs are kept in it. Each has its own count, mean and β, and is
+ * scored from that count outside the vector loop, so its predictive is still
+ * exact. The slot's probability is the sum of theirs.
  *
  * On each step the run that has just reached capacity - 1 observations arrives
- * at that slot as well, and the two are merged: the probabilities add, and the
- * statistics kept are those of the more probable one. An old run therefore
- * stays until a newer one outweighs it, and then the newer one takes its place.
+ * at the slot as a third. The two most probable of the three stay. The third is
+ * merged into the most probable: its probability is added there, and its
+ * statistics are given up for good.
  *
- * What is given up is the less probable of the two, for good. A new run has
- * capacity - 1 observations in which to outweigh the old one, and a change too
- * faint to show in that many is absorbed. Up to that length nothing changes:
- * every run still has a hypothesis of its own.
+ * One run would be enough to stop the false changes, but not to see a faint
+ * real one. A new run would have to outweigh the old one by the time it reached
+ * the slot, and a change too faint to show in capacity - 1 observations never
+ * would. With two, the old run and the strongest newer one both stay, and go on
+ * gathering evidence until one of them wins.
+ *
+ * The third goes to the most probable run, not to the one nearest it in age.
+ * On stationary data that keeps the stray probability with the run that is
+ * right. Measured, either other choice (the nearest run, or no run at all)
+ * reported several times as many changes that were not there.
+ *
+ * Up to capacity - 1 observations nothing changes: every run has a hypothesis
+ * of its own.
  *
  * =============================================================================
  * VERSION HISTORY
@@ -363,7 +372,8 @@ static void start_fresh(bocpd_asm_t *b)
     b->mu[head] = b->prior.mu0;
     b->beta[head] = b->prior.beta0;
     b->ln_beta[head] = b->ln_beta0;
-    b->tail_count = 0;
+    b->tail[0].count = 0;
+    b->tail[1].count = 0;
 
     b->t = 0;
     b->map_runlength = 0;
@@ -541,12 +551,13 @@ static inline size_t find_value(const double *values, size_t n_padded, double va
 }
 
 /*=============================================================================
- * THE RUN THAT HAS OUTGROWN THE TABLES
+ * THE RUNS OF THE LAST SLOT
  *
- * At most one run has more observations than the tables reach. Its count is no
- * longer its index, so it cannot go through the vector loop, and it is scored
- * here from the count itself. This is one run per step however long it gets, so
- * what matters is that the result stays exact as the count grows without limit.
+ * Two runs are kept apart from the arrays. Their counts are not indices into
+ * the tables, so they cannot go through the vector loop, and they are scored
+ * here from the counts themselves. It is two runs per step however long they
+ * get, so what matters is that the result stays exact as a count grows without
+ * limit.
  *=============================================================================*/
 
 /** @brief ln(a) - ln(b) for positive a and b, absolute error about 4e-11. */
@@ -559,7 +570,8 @@ static inline double ln_quotient(double a, double b)
 }
 
 /**
- * @brief ln((β + added) / β) for added ≥ 0, relative error about 5e-11.
+ * @brief ln(β_new / β) for both runs, where β_new = β + added and added ≥ 0.
+ *        Relative error about 5e-11.
  *
  * ln p multiplies this by α, which has no upper limit here. An absolute error
  * would be magnified by as much, so the difference of two logs that serves the
@@ -571,30 +583,46 @@ static inline double ln_quotient(double a, double b)
  * terms are enough. A larger step is an outlier for a run this long, the result
  * is no longer small, and the difference of two logs is accurate again.
  */
-static inline double ln_growth(double beta, double added)
+static inline __m128d ln_growth(__m128d beta, __m128d beta_new, __m128d added)
 {
-    const double largest_s = 0.1715728752538099;  /* (√2 - 1) / (√2 + 1) */
-    const double beta_new = beta + added;
-    const double s = added / (beta + beta_new);
+    const __m128d largest_s = _mm_set1_pd(0.1715728752538099);  /* (√2 - 1) / (√2 + 1) */
+    const __m128d s = _mm_div_pd(added, _mm_add_pd(beta, beta_new));
+    const __m128d s2 = _mm_mul_pd(s, s);
 
-    if (s <= largest_s)
+    /* 2·atanh(s) / s = 2 + 2s²/3 + 2s⁴/5 + 2s⁶/7 + 2s⁸/9 + 2s¹⁰/11 */
+    __m128d p = _mm_set1_pd(2.0 / 11.0);
+    p = _mm_fmadd_pd(p, s2, _mm_set1_pd(2.0 / 9.0));
+    p = _mm_fmadd_pd(p, s2, _mm_set1_pd(2.0 / 7.0));
+    p = _mm_fmadd_pd(p, s2, _mm_set1_pd(2.0 / 5.0));
+    p = _mm_fmadd_pd(p, s2, _mm_set1_pd(2.0 / 3.0));
+    p = _mm_fmadd_pd(p, s2, _mm_set1_pd(2.0));
+
+    __m128d growth = _mm_mul_pd(s, p);
+
+    /* "Not at most the largest", so that an s which is not a number, from a β
+     * that has overflowed, takes the other way as well */
+    const int large = _mm_movemask_pd(_mm_cmp_pd(s, largest_s, _CMP_NLE_UQ));
+
+    if (large)
     {
-        const double s2 = s * s;
-        double p = 2.0 / 11.0;
+        double value[2], from[2], to[2];
 
-        p = p * s2 + 2.0 / 9.0;
-        p = p * s2 + 2.0 / 7.0;
-        p = p * s2 + 2.0 / 5.0;
-        p = p * s2 + 2.0 / 3.0;
-        p = p * s2 + 2.0;
-        return s * p;
+        _mm_storeu_pd(value, growth);
+        _mm_storeu_pd(from, beta);
+        _mm_storeu_pd(to, beta_new);
+
+        for (int k = 0; k < 2; k++)
+            if (large & (1 << k))
+                value[k] = ln_quotient(to[k], from[k]);
+
+        growth = _mm_loadu_pd(value);
     }
 
-    return ln_quotient(beta_new, beta);
+    return growth;
 }
 
 /**
- * @brief Score x under the run that has outgrown the tables, and update it.
+ * @brief Score x under the two runs of the last slot, and update them.
  *
  * The density is the one every other run gets,
  *
@@ -608,45 +636,104 @@ static inline double ln_growth(double beta, double added)
  *   ln Γ(α+½) - ln Γ(α) = ½·ln α - 1/(8α) + 1/(192α³) - 1/(640α⁵)
  *                         + 17/(14336α⁷) - 31/(18432α⁹) + ...
  *
- * The capacity is at least 32, so α is above 16 here, and from 16 on these five
- * terms are within 3e-16 of the exact value. The ½·ln α joins the other
- * logarithms of K, which leaves a single quotient to take the log of.
+ * The capacity is at least 32, so these runs have 31 observations or more and α
+ * is above 15.5. From there on these five terms are within 4e-16 of the exact
+ * value. The ½·ln α joins the other logarithms of K, which leaves one quotient
+ * per run to take the log of.
+ *
+ * The two runs are the two lanes of every vector here, so the second costs
+ * little more than the first. They share one call of the log and one of the exp.
  *
  * Not inlined, on purpose. Inlined, it changes the stack frame and the code of
  * bocpd_ultra_step(), and a step on a stream that never gets here measured
  * slower at some sizes.
  *
- * @return p(x | that run), within the limits of exp_avx2()
+ * @param density  Receives p(x | run) for each run, within the limits of
+ *                 exp_avx2()
  */
-static NEVER_INLINE double step_tail(bocpd_asm_t *b, double x)
+static NEVER_INLINE void step_tails(bocpd_asm_t *b, double x, double density[2])
 {
-    const double count = (double)b->tail_count;
-    const double kappa = b->prior.kappa0 + count;
-    const double alpha = b->prior.alpha0 + 0.5 * count;
+    const __m128d one = _mm_set1_pd(1.0);
+    const __m128d half = _mm_set1_pd(0.5);
 
-    const double z = x - b->tail_mu;
-    const double beta = b->tail_beta;
-    const double added = kappa / (2.0 * (kappa + 1.0)) * (z * z);
-    const double beta_new = beta + added;
+    const __m128d count = _mm_set_pd((double)b->tail[1].count, (double)b->tail[0].count);
+    const __m128d kappa = _mm_add_pd(_mm_set1_pd(b->prior.kappa0), count);
+    const __m128d alpha = _mm_fmadd_pd(half, count, _mm_set1_pd(b->prior.alpha0));
+    const __m128d mu = _mm_set_pd(b->tail[1].mu, b->tail[0].mu);
+    const __m128d beta = _mm_set_pd(b->tail[1].beta, b->tail[0].beta);
 
-    b->tail_mu += z / (kappa + 1.0);
-    b->tail_beta = beta_new;
+    /* The update every run gets: 1/(κ+1) scales z in μ, κ/(2(κ+1)) scales z² in β */
+    const __m128d mu_gain = _mm_div_pd(one, _mm_add_pd(kappa, one));
+    const __m128d beta_gain = _mm_mul_pd(_mm_mul_pd(half, kappa), mu_gain);
+    const __m128d z = _mm_sub_pd(_mm_set1_pd(x), mu);
+    const __m128d added = _mm_mul_pd(beta_gain, _mm_mul_pd(z, z));
+    const __m128d beta_new = _mm_add_pd(beta, added);
+    const __m128d mu_new = _mm_fmadd_pd(z, mu_gain, mu);
+
+    _mm_storel_pd(&b->tail[0].mu, mu_new);
+    _mm_storeh_pd(&b->tail[1].mu, mu_new);
+    _mm_storel_pd(&b->tail[0].beta, beta_new);
+    _mm_storeh_pd(&b->tail[1].beta, beta_new);
+
+    /* ln Γ(α+½) - ln Γ(α) - ½·ln α */
+    const __m128d r = _mm_div_pd(one, alpha);
+    const __m128d r2 = _mm_mul_pd(r, r);
+    __m128d series = _mm_set1_pd(-31.0 / 18432.0);
+
+    series = _mm_fmadd_pd(series, r2, _mm_set1_pd(17.0 / 14336.0));
+    series = _mm_fmadd_pd(series, r2, _mm_set1_pd(-1.0 / 640.0));
+    series = _mm_fmadd_pd(series, r2, _mm_set1_pd(1.0 / 192.0));
+    series = _mm_fmadd_pd(series, r2, _mm_set1_pd(-1.0 / 8.0));
+    series = _mm_mul_pd(series, r);
+
+    /* ln p = ½·(ln scale - ln β_new) + series - α·ln(β_new / β),
+     * with scale = α·κ / (2π(κ+1)) */
+    const __m128d scale = _mm_mul_pd(_mm_mul_pd(alpha, kappa),
+                                     _mm_mul_pd(mu_gain, _mm_set1_pd(0.5 / M_PI)));
+    const __m256d ln =
+        log_avx2(_mm256_insertf128_pd(_mm256_castpd128_pd256(scale), beta_new, 1));
+    const __m128d ln_p = _mm_add_pd(
+        _mm_mul_pd(half, _mm_sub_pd(_mm256_castpd256_pd128(ln),
+                                    _mm256_extractf128_pd(ln, 1))),
+        _mm_fnmadd_pd(alpha, ln_growth(beta, beta_new, added), series));
+
+    /* The upper lanes repeat the lower ones, so that the exp is given nothing
+     * out of the ordinary */
+    const __m256d p =
+        exp_avx2(_mm256_insertf128_pd(_mm256_castpd128_pd256(ln_p), ln_p, 1));
+
+    _mm_storeu_pd(density, _mm256_castpd256_pd128(p));
 
     /* An observation too large to square has overflowed β, as it does in every
-     * other run. This run gets the least density there is, now and from here on. */
-    if (!is_finite(beta_new))
-        return 1e-300;
+     * other run. Such a run gets the least density there is, now and from here
+     * on. */
+    for (int k = 0; k < 2; k++)
+        if (!is_finite(b->tail[k].beta))
+            density[k] = 1e-300;
+}
 
-    const double r = 1.0 / alpha;
-    const double r2 = r * r;
-    const double series = r * (-1.0 / 8.0 + r2 * (1.0 / 192.0 + r2 * (-1.0 / 640.0 +
-                          r2 * (17.0 / 14336.0 - r2 * (31.0 / 18432.0)))));
+/** @brief The run at index i of the state arrays, as one kept apart from them. */
+static inline bocpd_tail_t run_at(const bocpd_asm_t *b, size_t head, size_t i)
+{
+    bocpd_tail_t run;
 
-    const double ln_p =
-        0.5 * ln_quotient(alpha * kappa / (2.0 * M_PI * (kappa + 1.0)), beta_new) +
-        series - alpha * ln_growth(beta, added);
+    run.count = i;
+    run.mu = b->mu[head + i];
+    run.beta = b->beta[head + i];
+    run.weight = b->weight[head + i];
+    return run;
+}
 
-    return _mm_cvtsd_f64(_mm256_castpd256_pd128(exp_avx2(_mm256_set1_pd(ln_p))));
+/** @brief Swap two runs unless the first is at least as probable. */
+static inline void put_in_order(bocpd_tail_t *first, bocpd_tail_t *second)
+{
+    if (second->weight > first->weight)
+    {
+        const bocpd_tail_t held = *first;
+
+        *first = *second;
+        *second = held;
+    }
 }
 
 /*=============================================================================
@@ -775,20 +862,24 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
         weight[i] = 0.0;
 
     /*
-     * A run that has outgrown the tables keeps its probability in the last slot
-     * and is scored on its own. With a zero weight, its slot is one more lane of
-     * padding to the loop below.
+     * Once the last slot is in use, its two runs are scored on their own. The
+     * slot's weight is the sum of theirs, and with that set to zero the slot is
+     * one more lane of padding to the loop below.
      *
-     * It is scored before the loop, not after. Its arithmetic is one long chain
-     * that shares nothing with the loop, so the processor works through it while
-     * the loop runs. After the loop, the step would have to wait for it.
+     * They are scored before the loop, not after. Their arithmetic is one long
+     * chain that shares nothing with the loop, so the processor works through it
+     * while the loop runs. After the loop, the step would have to wait for it.
      */
-    const size_t tail_count = b->tail_count;
-    double tail_joint = 0.0;
+    const int slot_in_use = b->tail[0].count != 0;
+    double tail_joint[2] = {0.0, 0.0};
 
-    if (tail_count)
+    if (slot_in_use)
     {
-        tail_joint = weight[cap - 1] * b->inv_total * step_tail(b, x);
+        double density[2];
+
+        step_tails(b, x, density);
+        tail_joint[0] = b->tail[0].weight * b->inv_total * density[0];
+        tail_joint[1] = b->tail[1].weight * b->inv_total * density[1];
         weight[cap - 1] = 0.0;
     }
 
@@ -864,16 +955,17 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
         }
     }
 
-    const double total = sum_lanes(sum_acc) + tail_joint;
+    const double slot_joint = tail_joint[0] + tail_joint[1];
+    const double total = sum_lanes(sum_acc) + slot_joint;
     const double changepoint = total * b->hazard;
     const double best_growth = max_lanes(best_acc);
-    const double tail_growth = tail_joint * b->one_minus_h;
+    const double slot_growth = slot_joint * b->one_minus_h;
 
-    /* weight[i] just grew to run length i + 1. On stationary data the run past
-     * the tables outweighs all of them, and then there is nothing to search for:
-     * it is about to be at index cap. */
+    /* weight[i] just grew to run length i + 1. On stationary data the last slot
+     * outweighs all of them, and then there is nothing to search for: it is
+     * about to be at index cap. */
     size_t map;
-    if (tail_growth > best_growth && tail_growth > changepoint)
+    if (slot_growth > best_growth && slot_growth > changepoint)
         map = cap;
     else
         map = (best_growth > changepoint)
@@ -909,39 +1001,53 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
     w[0] = changepoint;
 
     size_t new_len = n + 1;
-    size_t new_tail = 0;
+    int slot_kept = 0;
 
     if (new_len > cap)
     {
         /*
-         * The run now at index cap has more observations than the tables reach:
-         * it is the one that had already outgrown them, or else the one that
-         * reached the last slot a step ago. It shares that slot with the run
-         * below it. The slot holds the probability of both, and the statistics
-         * of the more probable one.
+         * Every run of cap - 1 observations or more shares the last slot, and
+         * two of them are kept. The run now at index cap - 1 has just got there.
+         * With it are the two that were in the slot already or, the first time,
+         * the run at index cap, which was at the last index a step ago.
          */
-        if (tail_count)
-            w[cap] = tail_growth;
+        bocpd_tail_t run[3];
+        int n_runs = 0;
 
-        if (w[cap] > w[cap - 1])
+        if (slot_in_use)
         {
-            if (tail_count)
+            for (int k = 0; k < 2; k++)
             {
-                new_tail = tail_count + 1;
-            }
-            else
-            {
-                /* It leaves the arrays here: its count is no longer its index */
-                new_tail = cap;
-                b->tail_mu = b->mu[new_head + cap];
-                b->tail_beta = b->beta[new_head + cap];
+                run[n_runs] = b->tail[k];
+                run[n_runs].count++;
+                run[n_runs].weight = tail_joint[k] * b->one_minus_h;
+                n_runs++;
             }
         }
+        else
+        {
+            run[n_runs++] = run_at(b, new_head, cap);
+        }
+        run[n_runs++] = run_at(b, new_head, cap - 1);
 
-        w[cap - 1] += w[cap];
+        /* The more probable first. Runs of equal weight keep their order. */
+        put_in_order(&run[0], &run[1]);
+        if (n_runs == 3)
+        {
+            put_in_order(&run[1], &run[2]);
+            put_in_order(&run[0], &run[1]);
+
+            /* The third is merged into the most probable */
+            run[0].weight += run[2].weight;
+        }
+
+        b->tail[0] = run[0];
+        b->tail[1] = run[1];
+        w[cap - 1] = run[0].weight + run[1].weight;
         new_len = cap;
+        slot_kept = 1;
 
-        /* The slot can now be the most likely where neither run was before */
+        /* The slot can now be the most likely where none of its runs was before */
         if (map >= cap - 1 || w[cap - 1] > (map == 0 ? changepoint : best_growth))
             map = cap - 1;
     }
@@ -960,9 +1066,13 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
         kept -= w[new_len];
     }
 
-    /* A run past the tables lives in the last slot and goes when that does */
-    if (new_len < cap)
-        new_tail = 0;
+    /* The runs of the last slot go when it does */
+    if (slot_kept && new_len < cap)
+    {
+        b->tail[0].count = 0;
+        b->tail[1].count = 0;
+        slot_kept = 0;
+    }
 
     /* Truncation reaches the most likely run only when more than a million run
      * lengths share the probability, each with less than the cutoff */
@@ -982,12 +1092,12 @@ void bocpd_ultra_step(bocpd_asm_t *b, double x)
 
     b->active_len = new_len;
     b->inv_total = inv_kept;
-    b->tail_count = new_tail;
     b->t++;
     b->p_changepoint = short_mass * inv_kept;
 
-    /* A run past the tables is reported by its length, which is not its slot */
-    b->map_runlength = (new_tail && map == cap - 1) ? new_tail : map;
+    /* The last slot is reported by the length of its more probable run, which is
+     * not the slot's index */
+    b->map_runlength = (slot_kept && map == cap - 1) ? b->tail[0].count : map;
     b->predictive = total;
 }
 

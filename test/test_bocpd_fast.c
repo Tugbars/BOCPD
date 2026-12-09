@@ -325,136 +325,250 @@ static int test_run_longer_than_capacity(void)
 }
 
 /*
+ * A change too faint to show within the capacity has to be found all the same.
+ * A shift of half a standard deviation takes about 80 observations to tell from
+ * noise, and the capacity here is 32.
+ *
+ * With one run kept in the last slot, every newer run that reached the slot was
+ * merged into the old one before it had the evidence to outweigh it, and only
+ * about one series in seven ended on the right run. The slot keeps the strongest
+ * newer run as well, which goes on gathering evidence there, and about three
+ * series in four end with the run that the change started, counted to within 20
+ * observations.
+ */
+static int test_faint_change_at_small_capacity(void)
+{
+    printf("=== Test: Faint Change At A Small Capacity ===\n");
+
+    enum { MAX_RUN = 32, N_SEEDS = 100, N_BEFORE = 1000, N_AFTER = 300, WITHIN = 20 };
+    const double shift = 0.5;
+    const bocpd_prior_t prior = {0.0, 1.0, 1.0, 1.0};
+    int found = 0;
+
+    for (int seed = 0; seed < N_SEEDS; seed++)
+    {
+        bocpd_asm_t cpd;
+
+        if (bocpd_ultra_init(&cpd, 250.0, prior, MAX_RUN) != 0)
+        {
+            printf("FAIL: Could not initialize BOCPD\n\n");
+            return -1;
+        }
+
+        srand(5000 + seed);
+        randn_reset();
+
+        for (int t = 0; t < N_BEFORE + N_AFTER; t++)
+            bocpd_ultra_step(&cpd, randn(t < N_BEFORE ? 0.0 : shift, 1.0));
+
+        long error = (long)cpd.map_runlength - N_AFTER;
+        found += error >= -WITHIN && error <= WITHIN;
+
+        bocpd_ultra_free(&cpd);
+    }
+
+    printf("The run after the change was being counted in %d/%d series\n", found, N_SEEDS);
+
+    if (found < N_SEEDS / 2)
+    {
+        printf("FAIL: a faint change is lost at a small capacity\n\n");
+        return -1;
+    }
+
+    printf("PASS\n\n");
+    return 0;
+}
+
+/*
  * Exact reference: the textbook Student-t through libm. It shares nothing with
  * the library's single-pass identity, tables or fast log and exp, so an error in
  * any of those cannot cancel out. It does share the truncation and capacity
  * rules, because those decide which distribution is being computed.
  *
- * Every run carries its own kappa and alpha here, so a run that outgrows the
- * capacity needs nothing special: it stays in the last slot and goes on being
- * updated like any other.
+ * Every run carries its own kappa and alpha here, so the two runs the library
+ * keeps apart in its last slot need no arithmetic of their own. They are the
+ * last two entries of `run`, scored and updated like any other.
  */
 #define REF_CAPACITY 256
 
 typedef struct
 {
-    size_t n;
+    double weight;  /* probability of the run */
+    double mu, kappa, alpha, beta;
+    size_t count;   /* observations in the run */
+} ref_run_t;
+
+typedef struct
+{
+    size_t n;       /* entries of r in use */
     size_t capacity;
     double hazard;
     bocpd_prior_t prior;
-    double r[REF_CAPACITY + 1];
-    double next[REF_CAPACITY + 1];
-    double ln_p[REF_CAPACITY + 1];
-    double mu[REF_CAPACITY + 1];
-    double kappa[REF_CAPACITY + 1];
-    double alpha[REF_CAPACITY + 1];
-    double beta[REF_CAPACITY + 1];
-    size_t count[REF_CAPACITY + 1];  /* observations in each run */
+    size_t n_runs;  /* runs alive: one more than n once the last slot holds two */
+    ref_run_t run[REF_CAPACITY + 1];
+    double r[REF_CAPACITY + 1];      /* the distribution as the library reports it */
+    size_t count[REF_CAPACITY + 1];  /* the run length each entry is reported as */
     double p_changepoint;
     double ln_predictive;
 } reference_t;
+
+/* A run with no observations: the prior */
+static ref_run_t reference_new_run(const reference_t *ref, double weight)
+{
+    ref_run_t run = {weight, ref->prior.mu0, ref->prior.kappa0, ref->prior.alpha0,
+                     ref->prior.beta0, 0};
+
+    return run;
+}
 
 static void reference_init(reference_t *ref, double lambda, bocpd_prior_t prior,
                            size_t capacity)
 {
     memset(ref, 0, sizeof(*ref));
-    ref->n = 1;
     ref->capacity = capacity;
     ref->hazard = 1.0 / lambda;
     ref->prior = prior;
+    ref->n = 1;
+    ref->n_runs = 1;
+    ref->run[0] = reference_new_run(ref, 1.0);
     ref->r[0] = 1.0;
-    ref->mu[0] = prior.mu0;
-    ref->kappa[0] = prior.kappa0;
-    ref->alpha[0] = prior.alpha0;
-    ref->beta[0] = prior.beta0;
+}
+
+/* The more probable first. Runs of equal weight keep their order. */
+static void reference_order(ref_run_t *first, ref_run_t *second)
+{
+    if (second->weight > first->weight)
+    {
+        ref_run_t held = *first;
+
+        *first = *second;
+        *second = held;
+    }
 }
 
 static void reference_step(reference_t *ref, double x)
 {
+    static ref_run_t next[REF_CAPACITY + 2];
+    static double ln_p[REF_CAPACITY + 1];
+    static double shown[REF_CAPACITY + 1];
     const double pi = 3.14159265358979323846;
-    size_t n = ref->n;
+    const size_t cap = ref->capacity;
+    const size_t n = ref->n_runs;
     double highest = -HUGE_VAL;
 
     for (size_t i = 0; i < n; i++)
     {
-        double a = ref->alpha[i];
-        double k = ref->kappa[i];
-        double nu = 2.0 * a;
-        double scale = ref->beta[i] * (k + 1.0) / (a * k);
-        double z = x - ref->mu[i];
+        const ref_run_t *run = &ref->run[i];
+        double nu = 2.0 * run->alpha;
+        double scale = run->beta * (run->kappa + 1.0) / (run->alpha * run->kappa);
+        double z = x - run->mu;
 
-        ref->ln_p[i] = lgamma(a + 0.5) - lgamma(a) - 0.5 * log(nu * pi * scale) -
-                       (a + 0.5) * log1p(z * z / (nu * scale));
-        if (ref->ln_p[i] > highest)
-            highest = ref->ln_p[i];
+        ln_p[i] = lgamma(run->alpha + 0.5) - lgamma(run->alpha) -
+                  0.5 * log(nu * pi * scale) -
+                  (run->alpha + 0.5) * log1p(z * z / (nu * scale));
+        if (ln_p[i] > highest)
+            highest = ln_p[i];
     }
 
+    /* Every run either ends, or absorbs x and is one observation longer */
     double changepoint = 0.0;
     for (size_t i = 0; i < n; i++)
     {
-        double joint = ref->r[i] * exp(ref->ln_p[i] - highest);
-        ref->next[i + 1] = joint * (1.0 - ref->hazard);
+        const ref_run_t *run = &ref->run[i];
+        double joint = run->weight * exp(ln_p[i] - highest);
+        double mu_new = (run->kappa * run->mu + x) / (run->kappa + 1.0);
+
+        next[i + 1].weight = joint * (1.0 - ref->hazard);
+        next[i + 1].beta = run->beta + 0.5 * (x - run->mu) * (x - mu_new);
+        next[i + 1].mu = mu_new;
+        next[i + 1].kappa = run->kappa + 1.0;
+        next[i + 1].alpha = run->alpha + 0.5;
+        next[i + 1].count = run->count + 1;
         changepoint += joint * ref->hazard;
     }
-    ref->next[0] = changepoint;
+    next[0] = reference_new_run(ref, changepoint);
 
     /* Every run paid the hazard into the changepoint term, so dividing it back
      * out leaves the density of x under all of them together */
     ref->ln_predictive = highest + log(changepoint / ref->hazard);
 
-    /* A run with as many observations as the capacity has no slot of its own.
-     * It shares the last one with the run below it: the slot holds the
-     * probability of both, and the statistics of the more probable one. */
+    /*
+     * Every run of capacity - 1 observations or more shares the last slot, and
+     * two of them are kept, as entries cap - 1 and cap. The run that has just
+     * reached cap - 1 observations is at index cap - 1. With it are the two kept
+     * so far, now at cap and cap + 1, or, the first time, the one run at cap.
+     * The two most probable stay and a third is merged into the first. They are
+     * taken in the library's order, which matters only on a tie.
+     */
     size_t len = n + 1;
-    int older_stays = 0;
+    int pair = 0;
 
-    if (len > ref->capacity)
+    if (len > cap)
     {
-        len = ref->capacity;
-        older_stays = ref->next[len] > ref->next[len - 1];
-        ref->next[len - 1] += ref->next[len];
+        ref_run_t among[3];
+        size_t n_among = 0;
+
+        for (size_t i = cap; i < len; i++)
+            among[n_among++] = next[i];
+        among[n_among++] = next[cap - 1];
+
+        reference_order(&among[0], &among[1]);
+        if (n_among == 3)
+        {
+            reference_order(&among[1], &among[2]);
+            reference_order(&among[0], &among[1]);
+            among[0].weight += among[2].weight;
+        }
+
+        next[cap - 1] = among[0];
+        next[cap] = among[1];
+        len = cap + 1;
+        pair = 1;
     }
 
+    /* The distribution as it is reported: the pair shows as one entry, with the
+     * length of its more probable run */
+    size_t n_shown = pair ? cap : len;
     double sum = 0.0;
-    for (size_t i = 0; i < len; i++)
-        sum += ref->next[i];
 
-    while (len > 1 && ref->next[len - 1] / sum < 1e-6)
-        len--;
+    for (size_t i = 0; i < n_shown; i++)
+    {
+        shown[i] = next[i].weight;
+        ref->count[i] = next[i].count;
+    }
+    if (pair)
+        shown[cap - 1] += next[cap].weight;
+
+    for (size_t i = 0; i < n_shown; i++)
+        sum += shown[i];
+
+    while (n_shown > 1 && shown[n_shown - 1] / sum < 1e-6)
+        n_shown--;
+
+    /* The pair goes when the last slot does */
+    if (n_shown < cap)
+        pair = 0;
 
     sum = 0.0;
-    for (size_t i = 0; i < len; i++)
-        sum += ref->next[i];
+    for (size_t i = 0; i < n_shown; i++)
+        sum += shown[i];
 
+    ref->n = n_shown;
+    ref->n_runs = pair ? cap + 1 : n_shown;
     ref->p_changepoint = 0.0;
-    for (size_t i = 0; i < len; i++)
+
+    for (size_t i = 0; i < n_shown; i++)
     {
-        ref->r[i] = ref->next[i] / sum;
+        ref->r[i] = shown[i] / sum;
         if (i < 5)
             ref->p_changepoint += ref->r[i];
     }
 
-    for (size_t i = len - 1; i >= 1; i--)
+    for (size_t i = 0; i < ref->n_runs; i++)
     {
-        /* Run i is run i - 1 having absorbed x. The exception is the last slot
-         * when the older of its two runs kept it: that run was there already. */
-        size_t from = (older_stays && i == ref->capacity - 1) ? i : i - 1;
-        double k = ref->kappa[from];
-        double mu_old = ref->mu[from];
-        double mu_new = (k * mu_old + x) / (k + 1.0);
-
-        ref->beta[i] = ref->beta[from] + 0.5 * (x - mu_old) * (x - mu_new);
-        ref->mu[i] = mu_new;
-        ref->kappa[i] = k + 1.0;
-        ref->alpha[i] = ref->alpha[from] + 0.5;
-        ref->count[i] = ref->count[from] + 1;
+        ref->run[i] = next[i];
+        ref->run[i].weight /= sum;
     }
-
-    ref->mu[0] = ref->prior.mu0;
-    ref->kappa[0] = ref->prior.kappa0;
-    ref->alpha[0] = ref->prior.alpha0;
-    ref->beta[0] = ref->prior.beta0;
-    ref->n = len;
 }
 
 typedef struct
@@ -577,9 +691,9 @@ static double compare_with_reference(const reference_case_t *c, unsigned seed,
  * outliers end a long run in a single step.
  *
  * With a change expected every 8 observations, no run holds much probability.
- * The most likely run length keeps moving between 0, a recent run and the run
- * past the capacity, which is often second to a changepoint and ahead of every
- * other run. No other case gets into that state.
+ * The most likely run length keeps moving between 0, a recent run and the last
+ * slot, which is often second to a changepoint and ahead of every other run.
+ * No other case gets into that state.
  */
 static int test_matches_exact_reference(void)
 {
@@ -651,10 +765,11 @@ static int test_matches_exact_reference(void)
 }
 
 /*
- * The run past the capacity is scored by arithmetic of its own, and that has to
- * stay exact where the vector loop's would not: at an alpha in the millions, and
- * for a step of any size. A change is made all but impossible here, so that run
- * holds the whole distribution and `predictive` is its density.
+ * The two runs of the last slot are scored by arithmetic of their own, and that
+ * has to stay exact where the vector loop's would not: at an alpha in the
+ * millions, and for a step of any size. A change is made all but impossible
+ * here, so the older of the two holds the whole distribution and `predictive`
+ * is its density.
  *
  * Alpha in the millions. A run that long would take too long to feed in, so the
  * prior carries its weight: over twenty million observations. Beta starts 300
@@ -669,7 +784,7 @@ static int test_matches_exact_reference(void)
  * computed another way, and the run is still the whole distribution afterwards.
  *
  * Only steps on which that run is reported are compared. Before the capacity is
- * reached the run is in the vector loop, which is not what is under test.
+ * reached it is in the vector loop, which is not what is under test.
  */
 static int test_long_run_stays_exact(void)
 {
@@ -1751,6 +1866,7 @@ int main(void)
     failures += (test_run_length_after_shift() != 0);
     failures += (test_stationary_data() != 0);
     failures += (test_run_longer_than_capacity() != 0);
+    failures += (test_faint_change_at_small_capacity() != 0);
     failures += (test_matches_exact_reference() != 0);
     failures += (test_long_run_stays_exact() != 0);
     failures += (test_posterior_accessor() != 0);

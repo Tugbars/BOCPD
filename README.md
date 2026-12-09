@@ -20,7 +20,7 @@ The method is simple and costly. It carries one hypothesis for every run length 
 
 This repository exists to make that cheap enough to run on thousands of fast streams at once, such as one detector per traded instrument, while still computing the whole distribution:
 
-- **The whole distribution is kept.** Every run length up to the maximum you choose is tracked, in double precision. Nothing is pruned down to the few best candidates. The only run lengths dropped are the longest ones, once their probability falls below one in a million. A run that outlasts the maximum is carried on as a single hypothesis, so a long quiet stretch is not taken for a change.
+- **The whole distribution is kept.** Every run length up to the maximum you choose is tracked, in double precision. Nothing is pruned down to the few best candidates. The only run lengths dropped are the longest ones, once their probability falls below one in a million. Of the runs that outlast the maximum, the two most probable are carried on, so a long quiet stretch is not taken for a change.
 - **About 1 ns per run length.** A step that tracks 256 run lengths takes 0.29 µs on one core of a desktop processor.
 - **Many detectors at once.** A pool puts thousands of detectors in one allocation and lets them share their lookup tables.
 
@@ -165,7 +165,7 @@ The three arguments that matter:
 
 - **`hazard_lambda`** is how many observations you expect between changes. Smaller values make the detector quicker to declare one, and more prone to false alarms.
 - **`prior`** is what a run looks like before it has any data. `mu0` is its expected mean and `kappa0` is how many observations that guess is worth. `beta0 / alpha0` is roughly its expected variance, so scale `beta0` to your data. It is the value that matters most: far too large and the detector can miss every change, far too small and it sees them late.
-- **`max_run_length`** is how many run lengths get a hypothesis of their own, rounded up to a multiple of 8. Each takes 72 bytes, or 40 in a pool. A run that lasts longer is still followed, as a single hypothesis that keeps its true length and statistics, and `map_runlength` goes on counting past the limit. What the limit sets is how long a new run has to prove itself. After `max_run_length` observations it is merged with the old run, and only the more probable of the two is kept. A change that is plain within that many observations is found at any setting. One too faint to show by then is missed, so allow several times the number of observations the smallest change you care about needs. The accuracy table gives 16 for a shift of one standard deviation, and 34 nine times in ten.
+- **`max_run_length`** is how many run lengths get a hypothesis of their own, rounded up to a multiple of 8. Each takes 72 bytes, or 40 in a pool. Runs that last longer are still followed, but only the two most probable of them, each with its true length and statistics. In practice those are the old run and the strongest newer one. So `map_runlength` goes on counting past the limit, and a change too faint to show within the limit can still win later. What a small value gives up is every other candidate older than that, and with them some of the faintest changes. What a large value costs is time, about 1 ns per run length per observation.
 
 A NaN or an infinity restarts the detector, so filter out missing values first unless a gap should count as a change.
 

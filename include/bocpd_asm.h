@@ -125,12 +125,13 @@
  *
  * MAX RUN LENGTH:
  * - The number of run lengths that each get a hypothesis of their own
- * - A run that lasts longer is still followed, as one hypothesis that keeps its
- *   true length and statistics, so a long quiet stretch is not taken for a change
- * - It is also how long a new run has to outweigh the old one. After that many
- *   observations the two are merged and the less probable one is given up, so a
- *   change too faint to show by then is missed. Allow several times the number
- *   of observations the smallest change you care about needs
+ * - Runs that last longer are still followed, but only two of them: the two
+ *   most probable, each with its true length and statistics. In practice that
+ *   is the old run and the strongest newer one, so a long quiet stretch is not
+ *   taken for a change, and a change too faint to show within the max run
+ *   length can still win later
+ * - What a smaller value gives up is every other candidate older than that,
+ *   and with them some of the faintest changes
  * - Will be rounded up to a multiple of 8
  * - Memory usage: about 19 KB per detector per 256 max run length (11 KB in a pool)
  *
@@ -163,9 +164,10 @@
  *   - Entries sum to 1
  *   - There are never more than `capacity` entries. When all of them are in use,
  *     the last, out[capacity - 1], is the probability of every run of
- *     capacity - 1 observations or more. The probability of the most likely run
- *     is therefore at index map_runlength, or at the last index if
- *     map_runlength is beyond it
+ *     capacity - 1 observations or more. If that entry is the largest,
+ *     map_runlength is the length of the more probable of the two runs kept
+ *     there. The probability of the most likely run is therefore at index
+ *     map_runlength, or at the last index if map_runlength is beyond it
  *
  * RUN LENGTHS:
  *   Run length k means k observations in the current run. After the first
@@ -301,6 +303,21 @@ typedef struct bocpd_prior {
  *============================================================================*/
 
 /**
+ * @brief A run kept in the last slot, apart from the arrays.
+ *
+ * Internal. Every run of capacity - 1 observations or more shares the last
+ * slot, and the detector keeps the two most probable of them. A count beyond
+ * the tables is not an index into anything, so each carries its own.
+ */
+typedef struct bocpd_tail {
+    size_t count;   /**< Observations in the run. 0 when the place is empty. */
+    double mu;      /**< Posterior mean. */
+    double beta;    /**< Posterior rate. */
+    double weight;  /**< Unnormalized probability, on the scale of the detector's
+                         `weight` array. */
+} bocpd_tail_t;
+
+/**
  * @brief BOCPD detector.
  *
  * This structure is typically stack-allocated by the caller, then
@@ -376,15 +393,12 @@ typedef struct bocpd_asm {
     double ln_beta0;       /**< ln(prior.beta0), for each new hypothesis. */
 
     /*-------------------------------------------------------------------------
-     * Internal: the run that has outgrown the tables, if there is one. Its
-     * probability is in the last slot of `weight`. Its statistics are here,
-     * because its count is no longer its index.
+     * Internal: the two runs of the last slot, the more probable first. Both
+     * are empty until every run length is in use. From then on the last slot of
+     * `weight` holds the sum of their weights.
      *------------------------------------------------------------------------*/
 
-    size_t tail_count;     /**< Observations in that run. 0 when no run has more
-                                than the tables reach. */
-    double tail_mu;        /**< Its posterior mean. */
-    double tail_beta;      /**< Its posterior rate. */
+    bocpd_tail_t tail[2];
 
     /*-------------------------------------------------------------------------
      * Memory Management
@@ -411,7 +425,7 @@ typedef struct bocpd_asm {
      * time in bocpd_ultra_opt_asm.c.
      *------------------------------------------------------------------------*/
 
-    uint8_t reserved_pad[24];
+    uint8_t reserved_pad[48];
 
 } bocpd_asm_t;
 
@@ -522,10 +536,9 @@ typedef struct bocpd_grid {
  *         not positive, max_run_length below 16 or too large to size the
  *         arrays for, or allocation failure
  *
- * @note A run longer than max_run_length is still followed, but a new run then
- *       has only that many observations in which to outweigh it. See MAX RUN
- *       LENGTH at the top of this file. Memory usage scales linearly with
- *       max_run_length.
+ * @note Runs longer than max_run_length are still followed, the two most
+ *       probable of them. See MAX RUN LENGTH at the top of this file. Memory
+ *       usage scales linearly with max_run_length.
  */
 int bocpd_ultra_init(bocpd_asm_t *b, double hazard_lambda,
                      bocpd_prior_t prior, size_t max_run_length);

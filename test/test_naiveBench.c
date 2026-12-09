@@ -85,20 +85,29 @@ typedef struct {
     double mu0, kappa0, alpha0, beta0;
     double hazard;
     size_t max_len;
-    size_t active_len;
+    size_t active_len;   /* entries of r */
+    size_t n_runs;       /* runs alive: one more than active_len once the last
+                            slot holds two */
     size_t t;
-    
-    double *r;
+
+    double *r;           /* the distribution: probability of each run length */
+    double *weight;      /* probability of each run. It differs from r only in
+                            the last slot, whose two runs follow each other here */
     double *r_new;
     double *log_pp;
     double *post_mu;
     double *post_kappa;
     double *post_alpha;
     double *post_beta;
-    
+
     size_t map_runlength;
     double p_changepoint;
 } bocpd_naive_t;
+
+/* One run with everything that is known about it */
+typedef struct {
+    double weight, mu, kappa, alpha, beta;
+} naive_run_t;
 
 static double student_t_logpdf(double x, double mu, double nu, double sigma_sq)
 {
@@ -118,12 +127,14 @@ static double student_t_logpdf(double x, double mu, double nu, double sigma_sq)
 static void bocpd_naive_reset(bocpd_naive_t *b)
 {
     b->r[0] = 1.0;
+    b->weight[0] = 1.0;
     b->post_mu[0] = b->mu0;
     b->post_kappa[0] = b->kappa0;
     b->post_alpha[0] = b->alpha0;
     b->post_beta[0] = b->beta0;
 
     b->active_len = 1;
+    b->n_runs = 1;
     b->t = 0;
     b->map_runlength = 0;
     b->p_changepoint = 0.0;
@@ -134,29 +145,31 @@ static int bocpd_naive_init(bocpd_naive_t *b, double hazard_lambda,
                             size_t max_len)
 {
     memset(b, 0, sizeof(*b));
-    
+
     b->mu0 = mu0;
     b->kappa0 = kappa0;
     b->alpha0 = alpha0;
     b->beta0 = beta0;
     b->hazard = 1.0 / hazard_lambda;
     b->max_len = max_len;
-    
-    /* r_new holds one run length more than max_len until the two oldest are merged */
+
+    /* The last slot holds two runs, so there can be max_len + 1 of them, and
+     * one more while a step is deciding which two to keep */
     b->r = calloc(max_len, sizeof(double));
-    b->r_new = calloc(max_len + 1, sizeof(double));
-    b->log_pp = calloc(max_len, sizeof(double));
-    b->post_mu = calloc(max_len, sizeof(double));
-    b->post_kappa = calloc(max_len, sizeof(double));
-    b->post_alpha = calloc(max_len, sizeof(double));
-    b->post_beta = calloc(max_len, sizeof(double));
-    
-    if (!b->r || !b->r_new || !b->log_pp || !b->post_mu || !b->post_kappa ||
-        !b->post_alpha || !b->post_beta)
+    b->weight = calloc(max_len + 1, sizeof(double));
+    b->r_new = calloc(max_len + 2, sizeof(double));
+    b->log_pp = calloc(max_len + 1, sizeof(double));
+    b->post_mu = calloc(max_len + 2, sizeof(double));
+    b->post_kappa = calloc(max_len + 2, sizeof(double));
+    b->post_alpha = calloc(max_len + 2, sizeof(double));
+    b->post_beta = calloc(max_len + 2, sizeof(double));
+
+    if (!b->r || !b->weight || !b->r_new || !b->log_pp || !b->post_mu ||
+        !b->post_kappa || !b->post_alpha || !b->post_beta)
     {
         return -1;
     }
-    
+
     bocpd_naive_reset(b);
     return 0;
 }
@@ -164,6 +177,7 @@ static int bocpd_naive_init(bocpd_naive_t *b, double hazard_lambda,
 static void bocpd_naive_free(bocpd_naive_t *b)
 {
     free(b->r);
+    free(b->weight);
     free(b->r_new);
     free(b->log_pp);
     free(b->post_mu);
@@ -173,13 +187,44 @@ static void bocpd_naive_free(bocpd_naive_t *b)
     memset(b, 0, sizeof(*b));
 }
 
+/* Run i as the step has just left it: grown, and holding x */
+static naive_run_t naive_get(const bocpd_naive_t *b, size_t i)
+{
+    naive_run_t run = {b->r_new[i], b->post_mu[i], b->post_kappa[i],
+                       b->post_alpha[i], b->post_beta[i]};
+
+    return run;
+}
+
+static void naive_put(bocpd_naive_t *b, size_t i, naive_run_t run)
+{
+    b->r_new[i] = run.weight;
+    b->post_mu[i] = run.mu;
+    b->post_kappa[i] = run.kappa;
+    b->post_alpha[i] = run.alpha;
+    b->post_beta[i] = run.beta;
+}
+
+/* The more probable first. Runs of equal weight keep their order. */
+static void naive_order(naive_run_t *first, naive_run_t *second)
+{
+    if (second->weight > first->weight)
+    {
+        naive_run_t held = *first;
+
+        *first = *second;
+        *second = held;
+    }
+}
+
 static void bocpd_naive_step(bocpd_naive_t *b, double x)
 {
-    size_t n = b->active_len;
+    const size_t n = b->n_runs;
+    const size_t cap = b->max_len;
     double h = b->hazard;
     double omh = 1.0 - h;
 
-    /* Predictive density of x under each run length */
+    /* Predictive density of x under each run */
     double highest = -HUGE_VAL;
     for (size_t i = 0; i < n; i++)
     {
@@ -204,52 +249,21 @@ static void bocpd_naive_step(bocpd_naive_t *b, double x)
     double r0_sum = 0.0;
     for (size_t i = 0; i < n; i++)
     {
-        double r_pp = b->r[i] * exp(b->log_pp[i] - highest);
+        double r_pp = b->weight[i] * exp(b->log_pp[i] - highest);
 
         b->r_new[i + 1] = r_pp * omh;
         r0_sum += r_pp * h;
     }
     b->r_new[0] = r0_sum;
 
-    /* A run of max_len observations has no slot of its own. It shares the last
-     * one with the run below it: the slot holds the probability of both, and the
-     * statistics of the more probable one. */
-    size_t len = n + 1;
-    int older_stays = 0;
-
-    if (len > b->max_len)
+    /* Run i is run i - 1 having absorbed x. Run 0 is the prior: x was scored
+     * under the runs it ended, so the new run starts empty. */
+    for (size_t i = n; i > 0; i--)
     {
-        len = b->max_len;
-        older_stays = b->r_new[len] > b->r_new[len - 1];
-        b->r_new[len - 1] += b->r_new[len];
-    }
-
-    /* Negligible trailing run lengths are dropped */
-    double sum = 0.0;
-    for (size_t i = 0; i < len; i++)
-        sum += b->r_new[i];
-
-    while (len > 1 && b->r_new[len - 1] < NAIVE_TRUNC_THRESH * sum)
-        len--;
-
-    sum = 0.0;
-    for (size_t i = 0; i < len; i++)
-        sum += b->r_new[i];
-
-    for (size_t i = 0; i < len; i++)
-        b->r[i] = b->r_new[i] / sum;
-
-    /* Run length i is run length i - 1 having absorbed x. The exception is the
-     * last slot when the older of its two runs kept it: that run was there
-     * already. Run length 0 is the prior: x was scored under the runs it ended,
-     * so the new run starts empty. */
-    for (size_t i = len - 1; i > 0; i--)
-    {
-        size_t from = (older_stays && i == b->max_len - 1) ? i : i - 1;
-        double kappa_old = b->post_kappa[from];
-        double mu_old = b->post_mu[from];
-        double alpha_old = b->post_alpha[from];
-        double beta_old = b->post_beta[from];
+        double kappa_old = b->post_kappa[i - 1];
+        double mu_old = b->post_mu[i - 1];
+        double alpha_old = b->post_alpha[i - 1];
+        double beta_old = b->post_beta[i - 1];
 
         double kappa_new = kappa_old + 1.0;
         double mu_new = (kappa_old * mu_old + x) / kappa_new;
@@ -267,18 +281,85 @@ static void bocpd_naive_step(bocpd_naive_t *b, double x)
     b->post_alpha[0] = b->alpha0;
     b->post_beta[0] = b->beta0;
 
+    /*
+     * Every run of max_len - 1 observations or more shares the last slot, and
+     * two of them are kept, as runs max_len - 1 and max_len. The run that has
+     * just reached max_len - 1 observations is at that index. With it are the
+     * two kept so far, now one place up, or, the first time, the one run at
+     * max_len. The two most probable stay and a third is merged into the first.
+     * They are taken in the library's order, which matters only on a tie.
+     */
+    size_t len = n + 1;
+    int pair = 0;
+
+    if (len > cap)
+    {
+        naive_run_t among[3];
+        size_t n_among = 0;
+
+        for (size_t i = cap; i < len; i++)
+            among[n_among++] = naive_get(b, i);
+        among[n_among++] = naive_get(b, cap - 1);
+
+        naive_order(&among[0], &among[1]);
+        if (n_among == 3)
+        {
+            naive_order(&among[1], &among[2]);
+            naive_order(&among[0], &among[1]);
+            among[0].weight += among[2].weight;
+        }
+
+        naive_put(b, cap - 1, among[0]);
+        naive_put(b, cap, among[1]);
+        len = cap + 1;
+        pair = 1;
+    }
+
+    /* The distribution over run lengths: the pair shows as one entry */
+    size_t n_shown = pair ? cap : len;
+
+    for (size_t i = 0; i < n_shown; i++)
+        b->r[i] = b->r_new[i];
+    if (pair)
+        b->r[cap - 1] += b->r_new[cap];
+
+    /* Negligible trailing run lengths are dropped */
+    double sum = 0.0;
+    for (size_t i = 0; i < n_shown; i++)
+        sum += b->r[i];
+
+    while (n_shown > 1 && b->r[n_shown - 1] < NAIVE_TRUNC_THRESH * sum)
+        n_shown--;
+
+    /* The pair goes when the last slot does */
+    if (n_shown < cap)
+        pair = 0;
+
+    sum = 0.0;
+    for (size_t i = 0; i < n_shown; i++)
+        sum += b->r[i];
+
+    for (size_t i = 0; i < n_shown; i++)
+        b->r[i] /= sum;
+
+    b->active_len = n_shown;
+    b->n_runs = pair ? cap + 1 : n_shown;
+
+    for (size_t i = 0; i < b->n_runs; i++)
+        b->weight[i] = b->r_new[i] / sum;
+
     size_t max_idx = 0;
-    for (size_t i = 1; i < len; i++)
+    for (size_t i = 1; i < n_shown; i++)
     {
         if (b->r[i] > b->r[max_idx])
             max_idx = i;
     }
 
-    b->active_len = len;
     b->t++;
 
     /* kappa has grown by one for each observation in a run. That count is the
-     * slot's index, except for a run that has outgrown the last slot. */
+     * run's index, except in the last slot, where it is the count of the more
+     * probable of the two runs. */
     b->map_runlength = (size_t)(b->post_kappa[max_idx] - b->kappa0 + 0.5);
 
     double p = 0.0;
