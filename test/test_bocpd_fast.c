@@ -783,8 +783,10 @@ static int test_matches_exact_reference(void)
  * lies 8 standard deviations out more than doubles beta. Its growth is then
  * computed another way, and the run is still the whole distribution afterwards.
  *
- * Only steps on which that run is reported are compared. Before the capacity is
- * reached it is in the vector loop, which is not what is under test.
+ * The comparison starts at the first observation, when the run is still new and
+ * its log of beta is the prior's. That log has to be taken by the same fast log
+ * as every later one. With an exact log there, the two do not err alike, and
+ * alpha multiplies what is left: 2e-4 in the first density of this prior.
  */
 static int test_long_run_stays_exact(void)
 {
@@ -816,8 +818,6 @@ static int test_long_run_stays_exact(void)
         randn_reset();
 
         double worst = 0.0;
-        int compared = 0;
-        int compared_step = cases[c].step_at < 0;
 
         for (int t = 0; t < N_OBS; t++)
         {
@@ -826,28 +826,25 @@ static int test_long_run_stays_exact(void)
             bocpd_ultra_step(&cpd, x);
             reference_step(&ref, x);
 
-            if (cpd.map_runlength < cpd.capacity)
-                continue;
-
             double error = fabs(log(cpd.predictive) - ref.ln_predictive);
             if (error > worst)
                 worst = error;
-
-            compared++;
-            compared_step = compared_step || t == cases[c].step_at;
         }
 
+        /* One run from the first observation to the last, followed past the
+         * capacity: that is the run whose density was compared */
+        size_t run_length = cpd.map_runlength;
         bocpd_ultra_free(&cpd);
 
         printf("  %-22s log density off by %.2e over %d steps\n", cases[c].name, worst,
-               compared);
-        if (worst > max_error || compared < N_OBS / 2 || !compared_step)
+               N_OBS);
+        if (worst > max_error || run_length != (size_t)N_OBS)
             failed = 1;
     }
 
     if (failed)
     {
-        printf("FAIL: the run past the capacity is not scored exactly\n\n");
+        printf("FAIL: a long run is not scored exactly\n\n");
         return -1;
     }
 

@@ -107,7 +107,8 @@
  * PRIOR PARAMETERS:
  * - mu0: Set to expected data mean, or 0 if unknown
  * - kappa0: Confidence in mu0 (0.1 = very weak, 10 = strong)
- * - alpha0: Usually 1-2; smaller = heavier tails in predictive
+ * - alpha0: Usually 1-2; smaller = heavier tails in predictive. Keep it below
+ *   about 10,000: the error in a log density grows with it, by up to 4e-11 × alpha0
  * - beta0: Related to expected variance; beta0/alpha0 ≈ prior variance
  * - If the scale of the data is not known in advance, a grid chooses beta0 from
  *   the data: see bocpd_grid_t

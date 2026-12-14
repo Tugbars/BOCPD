@@ -333,6 +333,23 @@ static void build_tables(double *tables, size_t cap, bocpd_prior_t prior)
     }
 }
 
+/* Defined with log_avx2(), further down */
+static double log_avx2_one(double x);
+
+/**
+ * @brief ln(beta0) as a new run needs it.
+ *
+ * A run's first step subtracts the log of its new β from this, and α multiplies
+ * the difference. The log of the new β comes from log_avx2(), so this one has
+ * to as well: the two then err alike and the errors cancel. With the exact
+ * log from libm here, nothing cancels, and the first density of every run is
+ * off by up to 2e-11 × α: 2e-4 for a prior whose α is 12 million.
+ */
+static double ln_beta_of_new_run(double beta0)
+{
+    return log_avx2_one(beta0);
+}
+
 /** @brief Set up the configuration fields shared by init and pool init. */
 static void configure(bocpd_asm_t *b, double hazard_lambda, bocpd_prior_t prior,
                       size_t cap, const double *tables, double *state)
@@ -342,7 +359,7 @@ static void configure(bocpd_asm_t *b, double hazard_lambda, bocpd_prior_t prior,
     b->one_minus_h = 1.0 - b->hazard;
     b->trunc_thresh = 1e-6;
     b->prior = prior;
-    b->ln_beta0 = log(prior.beta0);
+    b->ln_beta0 = ln_beta_of_new_run(prior.beta0);
 
     b->tbl_log_norm = tables;
     b->tbl_alpha = tables + cap;
@@ -406,8 +423,14 @@ static inline int is_finite(double x)
  * @brief ln(x) for positive x, 4 lanes, absolute error about 2e-11.
  *
  * Accuracy matters more here than it first seems. ln p multiplies the difference
- * of two logs by α, which reaches capacity/2, so log error is magnified by that
- * much in the density.
+ * of two logs by α, which is alpha0 plus half the run's count, so log error is
+ * magnified by that much in the density.
+ *
+ * What keeps that small is that both logs come from here, at nearly the same
+ * argument, where the error is nearly the same and cancels. It does not cancel
+ * on the one step where a run's β passes a power of two times √2: the error of
+ * the series changes sign there, and that step is off by about 4e-11 × α. With
+ * alpha0 in the thousands or less this is far below the error of the exp.
  *
  * x = 2^e × m with m in [1/√2, √2), then ln(m) = 2·atanh(s), s = (m-1)/(m+1).
  * Centring m on 1 keeps |s| below 0.172, so the series can stop at s¹¹.
@@ -459,6 +482,12 @@ static inline __m256d log_avx2(__m256d x)
     p = _mm256_fmadd_pd(p, s2, _mm256_set1_pd(2.0));
 
     return _mm256_fmadd_pd(e, ln2, _mm256_mul_pd(s, p));
+}
+
+/** @brief ln(x) for one value, with exactly the errors of log_avx2(). */
+static double log_avx2_one(double x)
+{
+    return _mm_cvtsd_f64(_mm256_castpd256_pd128(log_avx2(_mm256_set1_pd(x))));
 }
 
 /**
@@ -1353,7 +1382,7 @@ int bocpd_grid_init(bocpd_grid_t *grid, size_t n_detectors, double beta0_ratio,
         }
 
         b->prior.beta0 = beta0;
-        b->ln_beta0 = log(beta0);
+        b->ln_beta0 = ln_beta_of_new_run(beta0);
         start_fresh(b);
     }
 
