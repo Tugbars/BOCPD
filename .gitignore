@@ -1,1 +1,6 @@
 /build
+
+# Bars downloaded by test/binance/pipeline.py
+/test/binance/data/
+
+__pycache__/

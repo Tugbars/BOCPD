@@ -141,6 +141,30 @@ add_custom_target(run_naive_bench
 )
 
 #===============================================================================
+# Series Driver for the Binance Pipeline
+#===============================================================================
+#
+# binance/pipeline.py prepares a series from market data, pipes it through this
+# program and reads the detector's reports back. The test is the program's own
+# check on a built-in series, which needs no data and no Python.
+
+add_executable(bocpd_series
+    ${TEST_DIR}/binance/bocpd_series.c
+)
+
+target_link_libraries(bocpd_series PRIVATE bocpd_asm)
+target_include_directories(bocpd_series PRIVATE ${INCLUDE_DIR})
+target_compile_options(bocpd_series PRIVATE ${BOCPD_COMPILE_FLAGS})
+
+if(WIN32 AND MINGW)
+    target_link_options(bocpd_series PRIVATE -mconsole)
+endif()
+
+if(UNIX OR MINGW)
+    target_link_libraries(bocpd_series PRIVATE m)
+endif()
+
+#===============================================================================
 # CTest Integration
 #===============================================================================
 
@@ -148,9 +172,11 @@ enable_testing()
 
 add_test(NAME Benchmark COMMAND bocpd_bench)
 add_test(NAME FastAVX2 COMMAND test_bocpd_fast)
+add_test(NAME SeriesDriver COMMAND bocpd_series --self-test)
 
 set_tests_properties(Benchmark PROPERTIES TIMEOUT 120)
 set_tests_properties(FastAVX2 PROPERTIES TIMEOUT 60)
+set_tests_properties(SeriesDriver PROPERTIES TIMEOUT 60)
 
 #===============================================================================
 # Custom Targets
@@ -236,6 +262,7 @@ message(STATUS "")
 message(STATUS "Test targets:")
 message(STATUS "  bocpd_bench      - Benchmark")
 message(STATUS "  test_bocpd_fast  - AVX2 tests")
+message(STATUS "  bocpd_series     - Series driver for binance/pipeline.py")
 message(STATUS "")
 message(STATUS "Custom targets (make <target>):")
 message(STATUS "  run_tests        - Run all tests via CTest")
